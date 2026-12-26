@@ -15,7 +15,7 @@ from urllib3.util.retry import Retry
 import llm
 import reports
 import sync_status
-from alerts import MAX_TEXT, due_soon_alert, shorten, token_expiry_alert
+from alerts import MAX_TEXT, due_soon_alert, missing_due_alert, shorten, token_expiry_alert
 from notion_markdown import escape_text, html_to_notion_markdown
 
 CANVAS_DOMAIN = os.environ["CANVAS_DOMAIN"]  # ej. tuescuela.instructure.com
@@ -210,7 +210,9 @@ REQUIRED_PROPERTIES = {
     "Completed At": {"date": {}},
     "Graded At": {"date": {}},
     # Memoria del sync, no son para editar a mano: el último "hecho" acordado
-    # entre Notion y Canvas, y la versión del PDF copiado.
+    # entre Notion y Canvas, la última fecha que mandó Canvas (para no borrar la
+    # que se puso a mano) y la versión del PDF copiado.
+    "Fecha Canvas": {"date": {}},
     "Hecho en Canvas": {"checkbox": {}},
     "PDF Canvas": {"rich_text": {}},
 }
@@ -789,6 +791,28 @@ def date_value(start):
     return {"date": {"start": start} if start else None}
 
 
+def due_date(current, canvas_due):
+    # Devuelve las propiedades de fecha a escribir y la fecha que queda en Notion.
+    # Canvas manda cuando tiene fecha. Cuando no, se respeta la que se puso a mano;
+    # solo se borra la que había venido de Canvas y el profesor quitó.
+    properties = {"Fecha Canvas": date_value(canvas_due)}
+    if canvas_due:
+        properties["Due Date"] = date_value(canvas_due)
+        return properties, canvas_due
+    in_notion = ((current.get("Due Date") or {}).get("date") or {}).get("start")
+    if in_notion and property_value(current["Due Date"]) == property_value(current.get("Fecha Canvas")):
+        properties["Due Date"] = date_value(None)
+        return properties, None
+    return properties, in_notion
+
+
+def due_moment(value):
+    # Una fecha puesta a mano sin hora vence al final de ese día, hora local.
+    if value and len(value) == 10:
+        return datetime.fromisoformat(value).replace(hour=23, minute=59, tzinfo=local_timezone())
+    return reports.parse_date(value)
+
+
 def completed_at(current, item, submission, done, delivered):
     # Lo entregado usa la fecha de entrega. Lo marcado a mano, la fecha en que se
     # marcó. Lo calificado sin entrega en línea (papel) no tiene fecha conocida.
@@ -813,8 +837,6 @@ def upsert_item(data_source_id, item, assignments):
         "Course": select_value(item.get("context_name") or "General"),
         "Canvas ID": {"rich_text": [{"text": {"content": canvas_id}}]},
         "Canvas Link": {"url": build_canvas_link(item.get("html_url"))},
-        # Siempre se manda, aunque esté vacía: así se borra si el profesor la quita.
-        "Due Date": {"date": {"start": item["plannable_date"]} if item.get("plannable_date") else None},
     }
 
     # Tareas, quizzes y discusiones calificadas: la nota sale de la tarea asociada.
@@ -849,6 +871,8 @@ def upsert_item(data_source_id, item, assignments):
     canvas_done = is_done_in_canvas(item, delivered)
 
     current = existing["properties"] if existing else {}
+    due_properties, due = due_date(current, item.get("plannable_date"))
+    properties.update(due_properties)
     done = merge_done(current, canvas_done, delivered)
     if done == canvas_done or set_canvas_complete(item, done):
         properties["Hecho en Canvas"] = {"checkbox": done}
@@ -876,7 +900,7 @@ def upsert_item(data_source_id, item, assignments):
         course=item.get("context_name") or "General",
         done=done or delivered,
         label=label,
-        due=reports.parse_date(item.get("plannable_date")),
+        due=due_moment(due),
         created=reports.parse_date(assignment.get("created_at")),
         completed=reports.parse_date(completed),
         graded=reports.parse_date(submission.get("graded_at")),
@@ -1109,16 +1133,23 @@ def run():
     undated = fetch_undated_items(items, assignments, course_names)
     print(f"{len(undated)} tareas sin fecha de entrega")
     tasks = []
+    missing_due = []
     for item in items + undated:
         task = upsert_item(data_source_id, item, assignments)
         if item["plannable_type"] in ("assignment", "quiz", "discussion_topic"):
             tasks.append(task)
+        category = CATEGORIES.get(item["plannable_type"].replace("_", " ").title())
+        if category == "Assignment" and not task.done and not task.due:
+            missing_due.append((task.name, task.course))
 
     # Antes que anuncios y módulos: si algo de eso falla, la alerta ya salió.
     now = datetime.now(local_timezone())
     alert = due_soon_alert([(task.name, task.course, task.due) for task in tasks if not task.done], now)
     if alert:
         send_alert("Entregas", *alert)
+    alert = missing_due_alert(missing_due, now)
+    if alert:
+        send_alert("Sin fecha", *alert, once=True, detail=alert[1])
 
     announcements = fetch_announcements(course_ids)
     print(f"{len(announcements)} anuncios encontrados en cursos activos")

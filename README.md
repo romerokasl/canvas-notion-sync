@@ -38,7 +38,7 @@ El workflow no tiene `schedule`: GitHub descarta la mayoría de corridas program
 
 ## Alertas de entregas
 
-En cada corrida, si hay tareas, quizzes o discusiones sin entregar que vencen hoy o mañana, el script crea una fila en la base **Alertas Canvas** ([alerts.py](alerts.py)). El aviso se repite cada 4 horas hasta que la entregues o la marques `Done`. También avisa si el sync falla (por ejemplo, si venció el token de Canvas).
+En cada corrida, si hay tareas, quizzes o discusiones sin entregar que vencen hoy o mañana, el script crea una fila en la base **Alertas Canvas** ([alerts.py](alerts.py)). El aviso se repite cada 4 horas hasta que la entregues o la marques `Done`. Además, una vez al día desde las 8:00, avisa de los assignments sin hacer que no tienen `Due Date`, hasta que la pongas. También avisa si el sync falla (por ejemplo, si venció el token de Canvas).
 
 1. La base necesita `Alerta` (title), `Tipo` (select), `Mensaje` (text) y `Fecha` (date). Conéctale la integración del sync.
 2. En GitHub, **Settings → Secrets and variables → Actions → Variables**, agrega `ALERTS_DATABASE_ID` con el ID de la base. Sin esta variable no se mandan alertas.
@@ -156,7 +156,7 @@ Pruebas (sin red ni tokens): `pip install pytest && python -m pytest tests`.
 ## Cómo funciona
 
 - Llama a `GET /api/v1/planner/items` de Canvas, que agrupa tareas, quizzes, discusiones con fecha y eventos de calendario en una sola respuesta paginada. Las tareas sin fecha de entrega, que el planner no devuelve, se agregan aparte.
-- Si cambia la fecha de entrega en Canvas, cambia en Notion en la siguiente corrida; si el profesor la quita, se borra.
+- Si cambia la fecha de entrega en Canvas, cambia en Notion en la siguiente corrida; si el profesor la quita, se borra. Si Canvas no trae fecha, se respeta la que pongas a mano en `Due Date`; `Fecha Canvas` es la memoria del sync para distinguir ambos casos (puedes ocultarla, no editarla).
 - Las llamadas a Canvas tienen timeout y se reintentan hasta 4 veces ante fallos de red o errores temporales.
 - Por cada item, hace upsert en Notion usando `Canvas ID` (`plannable_type-plannable_id`) como llave para evitar duplicados en corridas repetidas.
 - También trae los cursos activos y sus anuncios (`GET /api/v1/announcements`, últimos `ANNOUNCEMENTS_LOOKBACK_DAYS` días) y los sincroniza como items con `Type = Announcement`.
