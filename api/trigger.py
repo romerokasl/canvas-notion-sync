@@ -13,7 +13,7 @@ más 8 del botón dan el límite de 14.
 Variables de entorno (en Vercel):
   TRIGGER_SECRET            secreto compartido con el header del webhook de Notion
   GITHUB_TOKEN              PAT fine-grained con "Actions: Read and write" sobre este repo
-  GITHUB_REPO               opcional, default romerokasl/canvas-notion-sync
+  GITHUB_REPO               tu repo, "usuario/canvas-notion-sync"
   GITHUB_REF                opcional, default master
   TRIGGER_DAILY_LIMIT       opcional, default 14 (corridas por 24 h, incluye cron-job.org)
   TRIGGER_COOLDOWN_MINUTES  opcional, default 10 (minutos entre corridas manuales)
@@ -32,7 +32,7 @@ WORKFLOW_FILE = "sync.yml"
 
 
 def github(path, body=None):
-    repo = os.environ.get("GITHUB_REPO", "romerokasl/canvas-notion-sync")
+    repo = os.environ["GITHUB_REPO"]
     req = urllib.request.Request(
         f"https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/{path}",
         data=json.dumps(body).encode() if body is not None else None,
@@ -94,6 +94,9 @@ class handler(BaseHTTPRequestHandler):
         given = self.headers.get("X-Trigger-Secret", "").encode("utf-8", "surrogateescape")
         if not expected or not hmac.compare_digest(given, expected):
             return self._reply(401, {"ok": False, "error": "unauthorized"})
+
+        if not os.environ.get("GITHUB_REPO"):
+            return self._reply(500, {"ok": False, "error": "falta la variable GITHUB_REPO en Vercel"})
 
         rejected = check_quota(datetime.now(timezone.utc))
         if rejected:

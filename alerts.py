@@ -49,12 +49,13 @@ def due_soon_alert(tasks, now):
     return shorten(title, MAX_TITLE), shorten("\n".join(lines), MAX_TEXT)
 
 
-def token_expiry_alert(first_expiry, today):
+def token_expiry_alert(first_expiry, today, repo):
     """Aviso para renovar el token de Canvas, o None si aún no toca el primero.
 
     first_expiry: fecha AAAA-MM-DD en que vence el primer token. El primer aviso es
     una semana antes y se repite cada TOKEN_REMINDER_EVERY días, sin cambiar la
     fecha. El título es el mismo durante todo un ciclo, para avisar una sola vez.
+    repo: "usuario/repo" donde se guarda el secret.
     """
     first = date.fromisoformat(first_expiry) - timedelta(days=TOKEN_NOTICE_DAYS)
     if today < first:
@@ -72,5 +73,5 @@ def token_expiry_alert(first_expiry, today):
         f"Expiration date: {new_expiry}\n"
         "Expiration time: 12:00 PM\n"
         "Luego corre esto y pega el token nuevo:\n"
-        "gh secret set CANVAS_TOKEN -R romerokasl/canvas-notion-sync",
+        f"gh secret set CANVAS_TOKEN -R {repo}",
     )

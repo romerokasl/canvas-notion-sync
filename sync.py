@@ -1078,7 +1078,9 @@ def remind_token_expiry():
     if not CANVAS_TOKEN_EXPIRES:
         return
     try:
-        alert = token_expiry_alert(CANVAS_TOKEN_EXPIRES.strip(), datetime.now(local_timezone()).date())
+        # GitHub Actions define GITHUB_REPOSITORY solo; falta únicamente al correr en local.
+        repo = os.environ.get("GITHUB_REPOSITORY") or "TU_USUARIO/canvas-notion-sync"
+        alert = token_expiry_alert(CANVAS_TOKEN_EXPIRES.strip(), datetime.now(local_timezone()).date(), repo)
     except ValueError as error:
         warn("CANVAS_TOKEN_EXPIRES no tiene el formato AAAA-MM-DD", error)
         return

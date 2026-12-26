@@ -339,13 +339,14 @@ def test_token_reminder_is_sent_once_from_a_week_before(world, monkeypatch):
 def test_token_reminder_repeats_a_week_before_each_expiry():
     day, expiry, seen, renewals = date(2026, 12, 25), date(2027, 3, 25), set(), []
     for _ in range(3 * 365):
-        alert = token_expiry_alert("2027-03-25", day)
+        alert = token_expiry_alert("2027-03-25", day, "ana/copia")
         if alert and alert[0] not in seen:  # el estudiante renueva por 90 días al recibirlo
             seen.add(alert[0])
             assert (expiry - day).days == 7
             expiry = day + timedelta(days=90)
             assert f"Expiration date: {expiry:%B} {expiry.day}, {expiry.year}" in alert[0]
             assert alert[0].split(" · ")[1] in alert[1].splitlines()
+            assert alert[1].endswith("-R ana/copia")
             renewals.append(day)
         day += timedelta(days=1)
     assert renewals[:3] == [date(2027, 3, 18), date(2027, 6, 9), date(2027, 8, 31)]

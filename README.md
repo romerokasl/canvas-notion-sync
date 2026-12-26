@@ -29,7 +29,7 @@ El workflow no tiene `schedule`: GitHub descarta la mayoría de corridas program
 
 1. Crea un *fine-grained token* de GitHub solo para este repo, con **Actions: Read and write**.
 2. En cron-job.org crea un cronjob:
-   - **URL**: `https://api.github.com/repos/romerokasl/canvas-notion-sync/actions/workflows/sync.yml/dispatches`
+   - **URL**: `https://api.github.com/repos/TU_USUARIO/canvas-notion-sync/actions/workflows/sync.yml/dispatches` (cambia `TU_USUARIO` por tu usuario de GitHub)
    - **Schedule**: `0 */4 * * *`, zona `America/El_Salvador` (0:00, 4:00, 8:00, 12:00, 16:00 y 20:00).
    - **Método**: `POST`, con body `{"ref":"master"}`.
    - **Headers**: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `Content-Type: application/json`, `X-GitHub-Api-Version: 2022-11-28`.
@@ -73,7 +73,7 @@ Botón de Notion ──POST + X-Trigger-Secret──▶ Vercel /api/trigger ─�
 3. **Vercel**: importa el repo como proyecto con *Framework Preset* = **Other** (si queda en "Python" el build falla con `PYTHON_ENTRYPOINT_NOT_FOUND`). Agrega en Settings → Environment Variables, solo para **Production** y como *Sensitive*:
    - `GITHUB_TOKEN` — el token del paso 1
    - `TRIGGER_SECRET` — el secreto del paso 2
-   - `GITHUB_REPO` (opcional) — `owner/repo`. Default: `romerokasl/canvas-notion-sync`.
+   - `GITHUB_REPO` — tu repo, `TU_USUARIO/canvas-notion-sync`
    - `GITHUB_REF` (opcional) — rama a correr. Default: `master`.
 
    Después de cambiar variables hay que redesplegar (`vercel deploy --prod --yes` o *Redeploy* en el dashboard). [.vercelignore](.vercelignore) hace que solo se publique `api/`.
@@ -86,7 +86,7 @@ Botón de Notion ──POST + X-Trigger-Secret──▶ Vercel /api/trigger ─�
 Al pulsar el botón el sync queda en cola en GitHub Actions y Notion se actualiza en ~2–3 min. Notion no muestra si el webhook funcionó; para confirmarlo:
 
 - En **Actions** debe aparecer una corrida nueva a la hora en que lo pulsaste, o desde la terminal: `gh run list --workflow sync.yml --limit 3`.
-- Si no aparece, revisa los logs del proyecto en Vercel (`POST /api/trigger`): `401` = el header no coincide con `TRIGGER_SECRET`; `429` = llegaste al límite diario o al tiempo mínimo entre syncs (ver [Límites](#límites)); `403` = lo bloqueó el Firewall; `502` = falla el token de GitHub (permisos o expiró).
+- Si no aparece, revisa los logs del proyecto en Vercel (`POST /api/trigger`): `401` = el header no coincide con `TRIGGER_SECRET`; `429` = llegaste al límite diario o al tiempo mínimo entre syncs (ver [Límites](#límites)); `403` = lo bloqueó el Firewall; `500` = falta `GITHUB_REPO`; `502` = falla el token de GitHub (permisos o expiró).
 - Prueba manual (en PowerShell usa `curl.exe`, no `curl`):
   ```bash
   curl.exe -X POST https://<tu-proyecto>.vercel.app/api/trigger -H "X-Trigger-Secret: <secreto>"
@@ -220,7 +220,7 @@ Con OpenRouter activado, los nombres de tareas y cursos, las notas y el texto de
 
 ### Antes de usarlo en otra cuenta o hacer merge
 
-- **Valores de este fork**: cambia `romerokasl/canvas-notion-sync` por tu repo en la URL de cron-job.org, en [alerts.py](alerts.py) (comando para renovar el token) y en [api/trigger.py](api/trigger.py) (o usa la variable `GITHUB_REPO` en Vercel).
+- **El botón ahora exige `GITHUB_REPO`** en Vercel; antes apuntaba por defecto al repo original. Si ya usas el botón, agrega la variable y redespliega.
 - **Sin cron-job.org no hay corridas automáticas**: configúralo antes de quitar el `schedule`.
 - **Si ya tenías una base con tareas archivadas**: como ya no se archiva, las que Canvas siga devolviendo se volverán a crear.
 - **Secrets y variables nuevos**, todos opcionales: `OPENROUTER_API_KEY` (secret), `ALERTS_DATABASE_ID`, `CANVAS_TOKEN_EXPIRES` y `OPENROUTER_MODEL` (variables).
