@@ -276,6 +276,22 @@ def test_categories(world):
     assert sync.type_properties("Course Grade")["Category"] == {"select": None}
 
 
+@pytest.mark.parametrize("key, flag", [("module_item-5", "Revisado Mod"), ("announcement-4", "Revisado Ann")])
+def test_reviewed_flags_belong_to_the_student(world, key, flag):
+    assert sync.REQUIRED_PROPERTIES[flag] == {"checkbox": {}}
+    world.file = {"id": 1}
+    world.announcements = [{"id": 4, "title": "Aviso", "context_code": "course_7", "posted_at": iso(NOW)}]
+    world.run()
+    page = world.notion.find(key)
+    assert flag not in page["properties"]  # Notion la crea desmarcada
+    page["properties"][flag] = {"checkbox": True}
+    page["properties"]["Name"] = {"title": [{"text": {"content": "Nombre viejo"}}]}
+    world.run()  # el nombre cambió, así que el sync sí actualiza la página
+    page = world.notion.find(key)
+    assert world.notion.value(page, "Name") != "Nombre viejo"
+    assert page["properties"][flag] == {"checkbox": True}
+
+
 def test_select_names_without_commas():
     assert sync.select_value("Semana 1, 2,3") == {"select": {"name": "Semana 1 - 2 - 3"}}
 

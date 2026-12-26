@@ -201,6 +201,10 @@ REQUIRED_PROPERTIES = {
         }
     },
     "Módulo": {"select": {}},
+    # Las marca el estudiante (recursos de módulos y anuncios); el sync nunca las
+    # escribe. Notion las crea desmarcadas, así que lo nuevo llega "sin revisar".
+    "Revisado Mod": {"checkbox": {}},
+    "Revisado Ann": {"checkbox": {}},
     # Cuándo se creó la tarea en Canvas, cuándo la completaste y cuándo la calificaron.
     "Created At": {"date": {}},
     "Completed At": {"date": {}},

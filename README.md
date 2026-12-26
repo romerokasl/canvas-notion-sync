@@ -172,6 +172,7 @@ Pruebas (sin red ni tokens): `pip install pytest && python -m pytest tests`.
 - Solo se escriben las propiedades que cambiaron, para no marcar todas las páginas como editadas en cada corrida.
 - Nada se archiva ni se borra: las tareas viejas quedan como historial. Para no verlas, filtra la vista o el gráfico por `Due Date` (por ejemplo, último mes en adelante).
 - `Category` agrupa los tipos para filtrar y graficar: `Assignment` (tareas y discusiones), `Quiz`, `Module` (archivos, páginas y enlaces) y `Announcement`. Los eventos y la nota general del curso quedan sin categoría.
+- `Revisado Mod` y `Revisado Ann` son casillas para que marques los recursos de módulos y los anuncios que ya viste. Lo nuevo llega desmarcado y el sync nunca las cambia. Para ver lo pendiente, filtra por `Category = Module` y `Revisado Mod` desmarcado, o por `Category = Announcement` y `Revisado Ann` desmarcado.
 - Sync bidireccional parcial, limitado al flag de "completado" (nunca toca entregas ni calificaciones). `Hecho en Canvas` guarda el último estado sincronizado; el lado que cambió desde entonces es el que manda:
   - Canvas → Notion: si marcas o desmarcas el item en el To-Do de Canvas, `Status` pasa a `Done` o a `Not started`.
   - Notion → Canvas: si pones `Status = Done` o se lo quitas, se marca o desmarca en el To-Do de Canvas (`POST/PUT /api/v1/planner/overrides`).
@@ -187,7 +188,7 @@ Este fork parte del repo original de [SantiMerino](https://github.com/SantiMerin
 - **Resumen diario y reporte semanal** ([reports.py](reports.py), [llm.py](llm.py)): Python calcula los datos y Qwen los redacta.
 - **Desmarcar también se sincroniza**: antes solo viajaba el "hecho"; ahora marcar y desmarcar funciona en ambos sentidos.
 - **Tareas sin fecha de entrega**, que el planner de Canvas no devuelve.
-- **Columnas nuevas**: `Category`, `Módulo`, `Created At`, `Completed At`, `Graded At`, `Days to Complete`, y dos internas del sync (`Hecho en Canvas`, `PDF Canvas`).
+- **Columnas nuevas**: `Category`, `Módulo`, `Revisado Mod`, `Revisado Ann`, `Created At`, `Completed At`, `Graded At`, `Days to Complete`, y dos internas del sync (`Hecho en Canvas`, `PDF Canvas`).
 - **Reintentos y timeout** en las llamadas a Canvas, y más reintentos cuando Notion limita la velocidad.
 - **Pruebas** ([tests/test_sync.py](tests/test_sync.py)) con Canvas y Notion simulados, sin red ni tokens.
 
