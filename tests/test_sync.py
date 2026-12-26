@@ -20,6 +20,7 @@ os.environ.pop("SYNC_STATUS_DATABASE_ID", None)
 os.environ.pop("OPENROUTER_API_KEY", None)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import alerts  # noqa: E402
 import reports  # noqa: E402
 import sync  # noqa: E402
 from alerts import due_soon_alert, token_expiry_alert  # noqa: E402
@@ -94,7 +95,7 @@ class FakeNotion:
         # Los reportes dependen de la hora en que corre la prueba; se prueban aparte.
         return [
             p for p in self.pages_by_id.values()
-            if p["source"] == "alerts" and self.value(p, "Tipo") in ("Entregas", "Error", "Token")
+            if p["source"] == "alerts" and self.value(p, "Tipo") in ("Entregas", "Error", "Token", "Sin fecha")
         ]
 
     def reports(self):
@@ -192,6 +193,42 @@ def test_due_date_changes_and_removal_reach_notion(world):
     world.assignment["due_at"] = None
     world.run()
     assert world.value("Due Date") is None
+
+
+@pytest.mark.parametrize("manual", ["2027-01-10", "2027-01-10T15:00:00-06:00"])
+def test_manual_due_date_survives_while_canvas_has_none(world, manual):
+    world.assignment["due_at"] = None
+    world.run()
+    world.notion.find("assignment-1")["properties"]["Due Date"] = {"date": {"start": manual}}
+    world.run()
+    world.run()
+    assert world.notion.find("assignment-1")["properties"]["Due Date"] == {"date": {"start": manual}}
+    assert sync.stats["updated"] == 0
+    canvas_date = iso(NOW + timedelta(days=5))
+    world.assignment["due_at"] = canvas_date  # el profesor pone fecha: manda Canvas
+    world.run()
+    assert world.notion.find("assignment-1")["properties"]["Due Date"]["date"]["start"] == canvas_date
+
+
+def test_missing_due_date_alert_once_a_day_until_filled(world, monkeypatch):
+    monkeypatch.setattr(alerts, "MISSING_DUE_HOUR", 0)
+    world.assignment["due_at"] = None
+    world.run()
+    world.run()
+    (alert,) = world.notion.alerts()
+    assert world.notion.value(alert, "Mensaje") == "Curso · Tarea"
+    del world.notion.pages_by_id[alert["id"]]  # como si ya fuera otro día
+    world.notion.find("assignment-1")["properties"]["Due Date"] = {"date": {"start": "2027-01-10"}}
+    world.run()
+    assert world.notion.alerts() == []
+
+
+def test_missing_due_date_alert_waits_for_morning():
+    tasks = [("Tarea", "Curso")]
+    morning = datetime(2026, 12, 26, 8, tzinfo=ZoneInfo("America/El_Salvador"))
+    assert alerts.missing_due_alert(tasks, morning - timedelta(minutes=1)) is None
+    assert alerts.missing_due_alert(tasks, morning) == ("Agrega la fecha de entrega · 26/12/2026", "Curso · Tarea")
+    assert alerts.missing_due_alert([], morning) is None
 
 
 def test_undated_assignment_keeps_done_mark(world):

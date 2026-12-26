@@ -1,4 +1,4 @@
-"""Alertas de entregas próximas y del token de Canvas. Funciones puras: reciben los datos y arman el aviso.
+"""Alertas de entregas próximas, fechas faltantes y el token de Canvas. Funciones puras: reciben los datos y arman el aviso.
 
 sync.py escribe el aviso como una fila nueva en la base "Alertas Canvas" de
 Notion, y una automatización de Notion ("página añadida → enviar notificación")
@@ -10,6 +10,10 @@ from datetime import date, timedelta
 # Notion rechaza textos de más de 2000 caracteres.
 MAX_TEXT = 1900
 MAX_TITLE = 200
+
+# Hora local desde la que sale el aviso diario de fechas faltantes, para que no
+# llegue de madrugada.
+MISSING_DUE_HOUR = 8
 
 # Canvas da tokens de 90 días como máximo y se avisa 7 días antes. Si se renueva con
 # cada aviso, el siguiente toca 83 días después, otra vez una semana antes de vencer.
@@ -47,6 +51,19 @@ def due_soon_alert(tasks, now):
     title = " · ".join(f"{day}: {', '.join(group)}" for day, group in names.items())
     lines = [f"{days[due.date()]} {due:%H:%M} · {course} · {name}" for due, name, course in due_soon]
     return shorten(title, MAX_TITLE), shorten("\n".join(lines), MAX_TEXT)
+
+
+def missing_due_alert(tasks, now):
+    """Aviso para ponerle fecha a las tareas que no la tienen, o None si no toca.
+
+    tasks: lista de (nombre, curso) de assignments sin hacer y sin fecha.
+    El título solo lleva el día, así con once=True sale una vez al día.
+    """
+    if not tasks or now.hour < MISSING_DUE_HOUR:
+        return None
+    title = f"Agrega la fecha de entrega · {now:%d/%m/%Y}"
+    lines = [f"{course} · {name}" for name, course in tasks]
+    return title, shorten("\n".join(lines), MAX_TEXT)
 
 
 def token_expiry_alert(first_expiry, today, repo):
