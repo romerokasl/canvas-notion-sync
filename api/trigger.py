@@ -7,14 +7,15 @@ Límite de uso: el historial de corridas manuales en GitHub Actions hace de
 contador (sin base de datos). Se rechaza con 429 si ya hubo
 TRIGGER_DAILY_LIMIT corridas manuales en las últimas 24 h, o si la última fue
 hace menos de TRIGGER_COOLDOWN_MINUTES. Las corridas lanzadas a mano desde
-GitHub (Run workflow) también cuentan.
+GitHub (Run workflow) y las de cron-job.org también cuentan: 6 al día del cron
+más 8 del botón dan el límite de 14.
 
 Variables de entorno (en Vercel):
   TRIGGER_SECRET            secreto compartido con el header del webhook de Notion
   GITHUB_TOKEN              PAT fine-grained con "Actions: Read and write" sobre este repo
-  GITHUB_REPO               opcional, default SantiMerino/canvas-notion-sync
+  GITHUB_REPO               opcional, default romerokasl/canvas-notion-sync
   GITHUB_REF                opcional, default master
-  TRIGGER_DAILY_LIMIT       opcional, default 8 (corridas manuales por 24 h)
+  TRIGGER_DAILY_LIMIT       opcional, default 14 (corridas por 24 h, incluye cron-job.org)
   TRIGGER_COOLDOWN_MINUTES  opcional, default 10 (minutos entre corridas manuales)
 """
 
@@ -31,7 +32,7 @@ WORKFLOW_FILE = "sync.yml"
 
 
 def github(path, body=None):
-    repo = os.environ.get("GITHUB_REPO", "SantiMerino/canvas-notion-sync")
+    repo = os.environ.get("GITHUB_REPO", "romerokasl/canvas-notion-sync")
     req = urllib.request.Request(
         f"https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/{path}",
         data=json.dumps(body).encode() if body is not None else None,
@@ -53,7 +54,7 @@ def github(path, body=None):
 
 def check_quota(now):
     """Devuelve None si se puede disparar, o (status, body) para rechazar."""
-    limit = int(os.environ.get("TRIGGER_DAILY_LIMIT", "8"))
+    limit = int(os.environ.get("TRIGGER_DAILY_LIMIT", "14"))
     cooldown = timedelta(minutes=int(os.environ.get("TRIGGER_COOLDOWN_MINUTES", "10")))
     since = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     query = urllib.parse.urlencode(

@@ -1,6 +1,6 @@
 # canvas-notion-sync
 
-Sincroniza tareas, quizzes, discusiones, eventos, anuncios, recursos de módulos y notas de Canvas Instructure hacia una base de datos de Notion, corriendo automáticamente cada 3 horas vía GitHub Actions.
+Sincroniza tareas, quizzes, discusiones, eventos, anuncios, recursos de módulos y notas de Canvas Instructure hacia una base de datos de Notion, corriendo cada 4 horas en GitHub Actions (disparado desde cron-job.org), y avisa de las entregas de hoy y mañana.
 
 Guía completa: ver el post "Canvas + Notion: guía de sincronización" en Notion.
 
@@ -12,18 +12,42 @@ Guía completa: ver el post "Canvas + Notion: guía de sincronización" en Notio
    - `CANVAS_TOKEN` — tu Canvas Access Token (Account → Settings → New Access Token)
    - `NOTION_TOKEN` — el Internal Integration Secret de tu integración de Notion
    - `NOTION_DATABASE_ID` — el ID de tu base de datos "Canvas Sync" en Notion
-   - `ARCHIVE_OVERDUE_AFTER_DAYS` (opcional) — días de gracia antes de archivar tareas vencidas sin completar. Default: `30`.
    - `ANNOUNCEMENTS_LOOKBACK_DAYS` (opcional) — cuántos días atrás de anuncios traer en cada corrida. Default: `30`.
-   - `TIMEZONE` (opcional) — zona horaria para las fechas que aparecen dentro del contenido de cada página (ej. `America/El_Salvador`). Default: `UTC`.
+   - `TIMEZONE` (opcional) — zona horaria para las fechas que aparecen dentro del contenido de cada página (ej. `America/El_Salvador`). Default en el workflow: `America/El_Salvador`. También define qué es "hoy" y "mañana" en las alertas.
 3. Confirma que la base de datos de Notion tenga estas propiedades: `Name` (title), `Course` (select), `Type` (select), `Due Date` (date), `Status` (status), `Canvas Link` (url), `Canvas ID` (rich text), `Grade` (rich text).
    - `Type` va a ir recibiendo valores nuevos automáticamente (Notion los crea solo): `Assignment`, `Quiz`, `Discussion Topic`, `Calendar Event`, `Announcement`, `File`, `Page`, `External Url`, `External Tool`, `Course Grade`.
+   - El resto de propiedades las crea el script si faltan. `Hecho en Canvas` y `PDF Canvas` son la memoria del sync: puedes ocultarlas, pero no las edites.
 4. Confirma que tu integración de Notion esté conectada a esa base de datos (`···` → Connections).
    - La integración necesita las capabilities de contenido (leer, insertar y actualizar contenido), que vienen activas por defecto en una integración interna.
 5. Ve a la pestaña **Actions** del repo y corre el workflow "Sync Canvas to Notion" manualmente (`Run workflow`) para probarlo.
 
+   - En un fork, GitHub pide habilitar Actions primero en esa misma pestaña.
+
+## Corrida automática cada 4 horas (cron-job.org)
+
+El workflow no tiene `schedule`: GitHub descarta la mayoría de corridas programadas y deshabilita el workflow tras 60 días sin commits. En su lugar, [cron-job.org](https://cron-job.org) llama a la API de GitHub.
+
+1. Crea un *fine-grained token* de GitHub solo para este repo, con **Actions: Read and write**.
+2. En cron-job.org crea un cronjob:
+   - **URL**: `https://api.github.com/repos/romerokasl/canvas-notion-sync/actions/workflows/sync.yml/dispatches`
+   - **Schedule**: `0 */4 * * *`, zona `America/El_Salvador` (0:00, 4:00, 8:00, 12:00, 16:00 y 20:00).
+   - **Método**: `POST`, con body `{"ref":"master"}`.
+   - **Headers**: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `Content-Type: application/json`, `X-GitHub-Api-Version: 2022-11-28`.
+   - Activa el aviso por correo si falla.
+3. Usa *Test run*: debe responder `204` y aparecer una corrida en **Actions**.
+
+## Alertas de entregas
+
+En cada corrida, si hay tareas, quizzes o discusiones sin entregar que vencen hoy o mañana, el script crea una fila en la base **Alertas Canvas** ([alerts.py](alerts.py)). El aviso se repite cada 4 horas hasta que la entregues o la marques `Done`. También avisa si el sync falla (por ejemplo, si venció el token de Canvas).
+
+1. La base necesita `Alerta` (title), `Tipo` (select), `Mensaje` (text) y `Fecha` (date). Conéctale la integración del sync.
+2. En GitHub, **Settings → Secrets and variables → Actions → Variables**, agrega `ALERTS_DATABASE_ID` con el ID de la base. Sin esta variable no se mandan alertas.
+   - Agrega también `CANVAS_TOKEN_EXPIRES` con la fecha en que vence tu primer token de Canvas (`AAAA-MM-DD`). El aviso para renovarlo llega una semana antes y se repite solo cada 83 días: si renuevas con cada aviso por 90 días, siempre llega una semana antes de vencer. No hay que cambiar la fecha. El aviso trae los datos para copiar en Canvas, incluida la nueva fecha de vencimiento.
+3. En Notion, agrega a la base una automatización: *página añadida → enviar notificación* a ti. Es lo que la manda al teléfono.
+
 ## Botón "Sincronizar ahora" en Notion (opcional)
 
-Para forzar un sync sin esperar las 3 horas. Notion no puede llamar la API de GitHub directamente, así que el botón manda un webhook a un relay en Vercel ([api/trigger.py](api/trigger.py)) que valida un secreto y dispara el workflow con `workflow_dispatch`.
+Para forzar un sync sin esperar las 4 horas. Notion no puede llamar la API de GitHub directamente, así que el botón manda un webhook a un relay en Vercel ([api/trigger.py](api/trigger.py)) que valida un secreto y dispara el workflow con `workflow_dispatch`.
 
 ```
 Botón de Notion ──POST + X-Trigger-Secret──▶ Vercel /api/trigger ──workflow_dispatch──▶ GitHub Actions ──▶ sync.py
@@ -36,7 +60,7 @@ Botón de Notion ──POST + X-Trigger-Secret──▶ Vercel /api/trigger ─�
 3. **Vercel**: importa el repo como proyecto con *Framework Preset* = **Other** (si queda en "Python" el build falla con `PYTHON_ENTRYPOINT_NOT_FOUND`). Agrega en Settings → Environment Variables, solo para **Production** y como *Sensitive*:
    - `GITHUB_TOKEN` — el token del paso 1
    - `TRIGGER_SECRET` — el secreto del paso 2
-   - `GITHUB_REPO` (opcional) — `owner/repo`. Default: `SantiMerino/canvas-notion-sync`.
+   - `GITHUB_REPO` (opcional) — `owner/repo`. Default: `romerokasl/canvas-notion-sync`.
    - `GITHUB_REF` (opcional) — rama a correr. Default: `master`.
 
    Después de cambiar variables hay que redesplegar (`vercel deploy --prod --yes` o *Redeploy* en el dashboard). [.vercelignore](.vercelignore) hace que solo se publique `api/`.
@@ -48,7 +72,7 @@ Botón de Notion ──POST + X-Trigger-Secret──▶ Vercel /api/trigger ─�
 
 Al pulsar el botón el sync queda en cola en GitHub Actions y Notion se actualiza en ~2–3 min. Notion no muestra si el webhook funcionó; para confirmarlo:
 
-- En **Actions** debe aparecer una corrida nueva con evento `workflow_dispatch` (las automáticas dicen `schedule`), o desde la terminal: `gh run list --workflow sync.yml --limit 3`.
+- En **Actions** debe aparecer una corrida nueva a la hora en que lo pulsaste, o desde la terminal: `gh run list --workflow sync.yml --limit 3`.
 - Si no aparece, revisa los logs del proyecto en Vercel (`POST /api/trigger`): `401` = el header no coincide con `TRIGGER_SECRET`; `429` = llegaste al límite diario o al tiempo mínimo entre syncs (ver [Límites](#límites)); `403` = lo bloqueó el Firewall; `502` = falla el token de GitHub (permisos o expiró).
 - Prueba manual (en PowerShell usa `curl.exe`, no `curl`):
   ```bash
@@ -57,14 +81,14 @@ Al pulsar el botón el sync queda en cola en GitHub Actions y Notion se actualiz
 
 ### Límites
 
-El cron corre 8 veces al día (cada 3 h); el botón agrega como máximo otras 8, o sea un sync cada ~1.5 h en promedio.
+cron-job.org corre 6 veces al día (cada 4 h) y esas corridas cuentan para el límite, así que quedan unas 8 para el botón.
 
 | Límite | Default | Respuesta | Variable en Vercel |
 |---|---|---|---|
-| Syncs manuales en las últimas 24 h | 8 | `429` | `TRIGGER_DAILY_LIMIT` |
-| Tiempo mínimo entre syncs manuales | 10 min | `429` | `TRIGGER_COOLDOWN_MINUTES` |
+| Syncs en las últimas 24 h (cron-job.org + manuales) | 14 | `429` | `TRIGGER_DAILY_LIMIT` |
+| Tiempo mínimo entre el último sync y el botón | 10 min | `429` | `TRIGGER_COOLDOWN_MINUTES` |
 
-El contador es el propio historial de GitHub Actions (corridas `workflow_dispatch`), así que no hace falta base de datos; las corridas lanzadas a mano desde GitHub también cuentan. Si GitHub no responde, el relay no dispara (falla cerrado). Además el workflow tiene `concurrency`: como máximo una corrida activa y una en espera.
+El contador es el propio historial de GitHub Actions (corridas `workflow_dispatch`), así que no hace falta base de datos; las corridas lanzadas a mano desde GitHub y las de cron-job.org también cuentan. El límite solo frena al botón, nunca a cron-job.org. Si GitHub no responde, el relay no dispara (falla cerrado). Además el workflow tiene `concurrency`: como máximo una corrida activa y una en espera.
 
 ### Seguridad
 
@@ -89,7 +113,7 @@ Cada corrida (cron o botón) escribe su resultado en una fila `Canvas → Notion
 | `Estado` | select | `En ejecución`, `Éxito con cambios`, `Éxito sin cambios`, `Completado con avisos`, `Error` |
 | `Último intento` / `Última finalización` | date | inicio y fin de la corrida |
 | `Nuevos` / `Actualizados` | number | páginas creadas / con propiedades o contenido cambiado |
-| `Resultado` | text | resumen: nuevos · actualizados · archivados · avisos (o el tipo de error) |
+| `Resultado` | text | resumen: nuevos · actualizados · avisos (o el tipo de error) |
 | `Corrida GitHub` | url | link a la corrida de Actions |
 
 Setup:
@@ -114,24 +138,28 @@ export NOTION_DATABASE_ID="..."
 python sync.py
 ```
 
+Pruebas (sin red ni tokens): `pip install pytest && python -m pytest tests`.
+
 ## Cómo funciona
 
-- Llama a `GET /api/v1/planner/items` de Canvas, que agrupa tareas, quizzes, discusiones con fecha y eventos de calendario en una sola respuesta paginada.
+- Llama a `GET /api/v1/planner/items` de Canvas, que agrupa tareas, quizzes, discusiones con fecha y eventos de calendario en una sola respuesta paginada. Las tareas sin fecha de entrega, que el planner no devuelve, se agregan aparte.
+- Si cambia la fecha de entrega en Canvas, cambia en Notion en la siguiente corrida; si el profesor la quita, se borra.
+- Las llamadas a Canvas tienen timeout y se reintentan hasta 4 veces ante fallos de red o errores temporales.
 - Por cada item, hace upsert en Notion usando `Canvas ID` (`plannable_type-plannable_id`) como llave para evitar duplicados en corridas repetidas.
 - También trae los cursos activos y sus anuncios (`GET /api/v1/announcements`, últimos `ANNOUNCEMENTS_LOOKBACK_DAYS` días) y los sincroniza como items con `Type = Announcement`.
-- Recorre los módulos de cada curso (`GET /api/v1/courses/:id/modules` + `.../items`) y sincroniza los recursos de contenido (archivos, páginas, enlaces/herramientas externas) con `Type = File/Page/External Url/External Tool`. Los items de módulo que son en realidad tareas/quizzes/discusiones se ignoran acá porque ya llegan por el planner.
+- Recorre los módulos de cada curso (`GET /api/v1/courses/:id/modules` + `.../items`) y sincroniza los recursos de contenido (archivos, páginas, enlaces/herramientas externas) con `Type = File/Page/External Url/External Tool` y el nombre del módulo en `Módulo`. Los items de módulo que son en realidad tareas/quizzes/discusiones se ignoran acá porque ya llegan por el planner.
 - Trae las notas: por actividad (`GET /api/v1/courses/:id/assignments?include[]=submission`, propia entrega del estudiante) se guardan en la propiedad `Grade` del item de esa tarea; y la nota general por materia (`GET /api/v1/users/self/enrollments`) se sincroniza como una fila aparte por curso con `Type = Course Grade`, que se actualiza en el lugar en cada corrida.
 - Escribe el contenido de cada página en una sección **📌 Detalles de Canvas** al inicio, para no tener que abrir Canvas:
   - Tareas, quizzes y discusiones: puntos, tipo de entrega, formatos permitidos, intentos, fechas de apertura/cierre, estado de tu entrega, instrucciones completas y rúbrica (como tabla).
   - Anuncios: el mensaje completo. Páginas de módulos: el contenido de la página.
   - El HTML de Canvas se convierte a markdown de Notion ([notion_markdown.py](notion_markdown.py)) y se escribe con `PATCH /v1/pages/:id/markdown` (API `2026-03-11`). Las ecuaciones del editor de Canvas quedan como ecuaciones de Notion; las imágenes quedan como link porque requieren sesión de Canvas.
   - Debajo queda un encabezado **✍️ Mis notas**: todo lo que escribas ahí no se toca. La sección de Canvas se reemplaza solo cuando cambia algo en Canvas (lleva un `ref:` con un hash en su pie), así que no edites dentro de ella.
-- Propiedades extra para priorizar (se crean solas si faltan): `Puntos`, `Entrega` (Sin entregar / Entregado / Tarde / Calificado / Faltante / No aplica), `Nota %`, y las fórmulas `Días restantes` y `Urgencia` (⚫ Vencida / 🔴 Alta ≤48 h / 🟠 Media ≤7 días / 🟢 Baja). Si Canvas dice que ya entregaste, el item pasa a `Done`.
-- `Resumen`, `Esfuerzo (h)` y `Revisar con IA` no las escribe el script: son para Notion AI (autofill) y los Custom Agents.
-- Los PDFs de los módulos se copian dentro de su página de Notion (File Upload API, una sola vez por archivo) para que Notion AI los pueda leer.
+- Propiedades extra para priorizar (se crean solas si faltan): `Puntos`, `Entrega` (Sin entregar / Entregado / Tarde / Calificado / Faltante / No aplica), `Nota %`, y las fórmulas `Días restantes` y `Urgencia` (⚫ Vencida / 🔴 Alta ≤48 h / 🟠 Media ≤7 días / 🟢 Baja). Si Canvas dice que ya entregaste, el item pasa a `Done`. Cuando te califican, `Entrega` pasa a `Calificado`, también si entregaste tarde o si no había entrega en línea.
+- Los PDFs de los módulos se copian dentro de su página de Notion (File Upload API) y se reemplazan si el profesor los actualiza. Otros PDFs que agregues tú no se tocan.
 - Solo se escriben las propiedades que cambiaron, para no marcar todas las páginas como editadas en cada corrida.
-- Al final de cada corrida, archiva (Notion `archived: true`, recuperable desde la papelera) las tareas vencidas: de inmediato si ya están en `Done`, o después de `ARCHIVE_OVERDUE_AFTER_DAYS` días si nunca se marcaron como completadas. Anuncios, recursos y notas generales no tienen `Due Date`, así que nunca se archivan solos.
-- Sync bidireccional parcial, limitado al flag de "completado" (nunca toca entregas ni calificaciones):
-  - Canvas → Notion: si el item está marcado como hecho en el To-Do de Canvas (`planner_override.marked_complete`), se pone `Status = Done` en Notion.
-  - Notion → Canvas: si el estudiante pone `Status = Done` en Notion antes de que Canvas lo sepa, se crea/actualiza un `planner_override` en Canvas con `marked_complete: true` vía `POST/PUT /api/v1/planner/overrides`.
+- Nada se archiva ni se borra: las tareas viejas quedan como historial. Para no verlas, filtra la vista o el gráfico por `Due Date` (por ejemplo, último mes en adelante).
+- `Category` agrupa los tipos para filtrar y graficar: `Assignment` (tareas y discusiones), `Quiz`, `Module` (archivos, páginas y enlaces) y `Announcement`. Los eventos y la nota general del curso quedan sin categoría.
+- Sync bidireccional parcial, limitado al flag de "completado" (nunca toca entregas ni calificaciones). `Hecho en Canvas` guarda el último estado sincronizado; el lado que cambió desde entonces es el que manda:
+  - Canvas → Notion: si marcas o desmarcas el item en el To-Do de Canvas, `Status` pasa a `Done` o a `Not started`.
+  - Notion → Canvas: si pones `Status = Done` o se lo quitas, se marca o desmarca en el To-Do de Canvas (`POST/PUT /api/v1/planner/overrides`).
   - Fuera de ese flag, el resto de los campos siguen siendo de un solo sentido: Canvas → Notion. Las notas son de solo lectura (Canvas → Notion), nunca se escriben calificaciones de vuelta.

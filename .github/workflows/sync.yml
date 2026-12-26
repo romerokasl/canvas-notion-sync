@@ -1,14 +1,14 @@
 name: Sync Canvas to Notion
 on:
-  schedule:
-    - cron: "0 */3 * * *"  # cada 3 horas
-  workflow_dispatch: {}     # botón para correrlo manualmente (también desde Notion vía api/trigger.py)
+  # Sin `schedule`: GitHub descarta la mayoría de corridas programadas y deshabilita el
+  # workflow tras 60 días sin commits. Lo dispara cron-job.org cada 4 horas (ver README).
+  workflow_dispatch: {}     # también el botón de Notion, vía api/trigger.py
 
 # El sync solo usa sus propios secrets; el GITHUB_TOKEN del job no necesita escribir.
 permissions:
   contents: read
 
-# Evita que un sync manual y uno programado escriban en Notion a la vez.
+# Evita que dos syncs (botón y cron-job.org) escriban en Notion a la vez.
 concurrency:
   group: canvas-notion-sync
   cancel-in-progress: false
@@ -28,10 +28,11 @@ jobs:
           CANVAS_TOKEN: ${{ secrets.CANVAS_TOKEN }}
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_DATABASE_ID: ${{ secrets.NOTION_DATABASE_ID }}
-          ARCHIVE_OVERDUE_AFTER_DAYS: ${{ secrets.ARCHIVE_OVERDUE_AFTER_DAYS }}
           ANNOUNCEMENTS_LOOKBACK_DAYS: ${{ secrets.ANNOUNCEMENTS_LOOKBACK_DAYS }}
-          TIMEZONE: ${{ secrets.TIMEZONE }}
+          TIMEZONE: ${{ secrets.TIMEZONE || 'America/El_Salvador' }}
           SYNC_STATUS_DATABASE_ID: ${{ vars.SYNC_STATUS_DATABASE_ID }}
+          ALERTS_DATABASE_ID: ${{ vars.ALERTS_DATABASE_ID }}
+          CANVAS_TOKEN_EXPIRES: ${{ vars.CANVAS_TOKEN_EXPIRES }}
       # sync.py reporta su propio final (éxito o error); esto solo cubre lo que
       # no alcanza a reportar: falla de pip o corrida cancelada. Solo usa stdlib.
       - name: Reportar falla en Notion

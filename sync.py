@@ -4,20 +4,21 @@ import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import httpx
 import requests
 from notion_client import APIResponseError, Client
+from notion_client.errors import HTTPResponseError, RequestTimeoutError
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 import sync_status
+from alerts import due_soon_alert, token_expiry_alert
 from notion_markdown import escape_text, html_to_notion_markdown
 
 CANVAS_DOMAIN = os.environ["CANVAS_DOMAIN"]  # ej. tuescuela.instructure.com
 CANVAS_TOKEN = os.environ["CANVAS_TOKEN"]
 NOTION_TOKEN = os.environ["NOTION_TOKEN"]
 NOTION_DATABASE_ID = os.environ["NOTION_DATABASE_ID"]
-
-# Tareas vencidas y sin completar se archivan solas pasado este tiempo, para
-# que no se acumulen indefinidamente. Configurable vía secret opcional.
-ARCHIVE_OVERDUE_AFTER_DAYS = int(os.environ.get("ARCHIVE_OVERDUE_AFTER_DAYS") or "30")
 
 # Cuántos días atrás de anuncios traer en cada corrida. Los anuncios no
 # cambian una vez posteados, así que no hace falta mirar más atrás de esto.
@@ -27,7 +28,37 @@ ANNOUNCEMENTS_LOOKBACK_DAYS = int(os.environ.get("ANNOUNCEMENTS_LOOKBACK_DAYS") 
 # (ej. "America/El_Salvador"). Las propiedades de fecha no dependen de esto.
 TIMEZONE = os.environ.get("TIMEZONE") or "UTC"
 
+# Base donde se escriben las alertas de entregas (ver alerts.py). Sin esta
+# variable no se mandan alertas.
+ALERTS_DATABASE_ID = os.environ.get("ALERTS_DATABASE_ID")
+
+# Fecha (AAAA-MM-DD) en que vence el primer CANVAS_TOKEN. Desde ahí el aviso para
+# renovarlo se repite solo (ver alerts.py).
+CANVAS_TOKEN_EXPIRES = os.environ.get("CANVAS_TOKEN_EXPIRES")
+
 CANVAS_HEADERS = {"Authorization": f"Bearer {CANVAS_TOKEN}"}
+
+# Segundos para conectar y para esperar respuesta: sin esto, una conexión
+# colgada dejaría la corrida esperando para siempre.
+CANVAS_TIMEOUT = (10, 60)
+
+
+def canvas_session():
+    # Reintenta fallos de red y errores temporales de Canvas (4 veces, con espera
+    # creciente). Los POST solo se reintentan si no llegaron a conectar, para no
+    # crear nada dos veces.
+    retry = Retry(
+        total=4,
+        backoff_factor=1,
+        status_forcelist=(429, 500, 502, 503, 504),
+        raise_on_status=False,
+    )
+    session = requests.Session()
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    return session
+
+
+canvas = canvas_session()
 
 # El contenido de cada página tiene una sección que maneja el script (entre
 # estos dos encabezados) y el resto queda libre para las notas del estudiante.
@@ -68,9 +99,27 @@ MODULE_RESOURCE_TYPE_LABELS = {
     "ExternalTool": "External Tool",
 }
 
+# Valores de "Entrega" que significan que el estudiante ya entregó.
+DELIVERED_LABELS = ("Entregado", "Tarde", "Calificado")
+
+# Agrupa los valores de "Type" para filtrar y graficar con una sola opción. Lo que
+# no está acá (eventos, nota general del curso) queda sin categoría.
+CATEGORIES = {
+    "Assignment": "Assignment",
+    "Sub Assignment": "Assignment",
+    "Discussion Topic": "Assignment",
+    "Quiz": "Quiz",
+    "Announcement": "Announcement",
+    "File": "Module",
+    "Page": "Module",
+    "Wiki Page": "Module",
+    "External Url": "Module",
+    "External Tool": "Module",
+}
+
 # Conteos de la corrida para el reporte de estado. El repo es público y sus
 # logs de Actions también, así que se imprimen conteos y nunca nombres.
-stats = {"created": 0, "updated": 0, "archived": 0, "warnings": 0}
+stats = {"created": 0, "updated": 0, "warnings": 0}
 
 
 def error_label(error):
@@ -112,6 +161,16 @@ def get_data_source_id():
 REQUIRED_PROPERTIES = {
     "Course": {"select": {}},
     "Type": {"select": {}},
+    "Category": {
+        "select": {
+            "options": [
+                {"name": "Assignment", "color": "blue"},
+                {"name": "Quiz", "color": "purple"},
+                {"name": "Module", "color": "gray"},
+                {"name": "Announcement", "color": "red"},
+            ]
+        }
+    },
     "Due Date": {"date": {}},
     "Status": {"status": {}},
     "Canvas Link": {"url": {}},
@@ -131,10 +190,11 @@ REQUIRED_PROPERTIES = {
             ]
         }
     },
-    # Las llena Notion AI (autofill) y los Custom Agents, no el script.
-    "Resumen": {"rich_text": {}},
-    "Esfuerzo (h)": {"number": {}},
-    "Revisar con IA": {"checkbox": {}},
+    "Módulo": {"select": {}},
+    # Memoria del sync, no son para editar a mano: el último "hecho" acordado
+    # entre Notion y Canvas, y la versión del PDF copiado.
+    "Hecho en Canvas": {"checkbox": {}},
+    "PDF Canvas": {"rich_text": {}},
 }
 
 TASK_TYPES_FORMULA = (
@@ -180,7 +240,7 @@ def ensure_schema(data_source_id):
 def canvas_get_paginated(url, params=None):
     items = []
     while url:
-        resp = requests.get(url, headers=CANVAS_HEADERS, params=params)
+        resp = canvas.get(url, headers=CANVAS_HEADERS, params=params, timeout=CANVAS_TIMEOUT)
         resp.raise_for_status()
         items.extend(resp.json())
         # Canvas pagina con un header Link estilo GitHub
@@ -192,6 +252,44 @@ def canvas_get_paginated(url, params=None):
 def fetch_planner_items():
     url = f"https://{CANVAS_DOMAIN}/api/v1/planner/items"
     return canvas_get_paginated(url, {"per_page": 50})
+
+
+def fetch_undated_items(planner_items, assignments, course_names):
+    # El planner no devuelve tareas sin fecha de entrega. Se arman con la misma
+    # forma que un item del planner, para que también lleguen a Notion y para que
+    # se borre la fecha si el profesor la quita.
+    seen = {(item["plannable_type"], item["plannable_id"]) for item in planner_items}
+    undated = {}
+    for (ptype, pid), assignment in assignments.items():
+        # Un quiz o discusión calificada está dos veces en el índice: gana su
+        # propio tipo, que es con el que lo identifica el planner.
+        if assignment.get("due_at"):
+            continue
+        if ptype != "assignment" or assignment["id"] not in undated:
+            undated[assignment["id"]] = (ptype, pid, assignment)
+    undated = [entry for entry in undated.values() if entry[:2] not in seen]
+    if not undated:
+        return []
+
+    overrides = {
+        (override["plannable_type"], override["plannable_id"]): override
+        for override in canvas_get_paginated(
+            f"https://{CANVAS_DOMAIN}/api/v1/planner/overrides", {"per_page": 50}
+        )
+    }
+    return [
+        {
+            "plannable_type": ptype,
+            "plannable_id": pid,
+            "course_id": assignment.get("course_id"),
+            "context_name": course_names.get(assignment.get("course_id")),
+            "html_url": assignment.get("html_url"),
+            "plannable": {"title": assignment.get("name") or "Sin título"},
+            "plannable_date": None,
+            "planner_override": overrides.get((ptype, pid)),
+        }
+        for ptype, pid, assignment in undated
+    ]
 
 
 def fetch_active_courses():
@@ -227,7 +325,7 @@ def fetch_module_resources(course_ids):
             items = canvas_get_paginated(items_url, {"per_page": 50})
             for item in items:
                 if item.get("type") in MODULE_RESOURCE_TYPE_LABELS:
-                    resources.append((course_id, item))
+                    resources.append((course_id, module.get("name") or "", item))
     return resources
 
 
@@ -254,7 +352,7 @@ def fetch_assignments(course_ids):
 def canvas_get_optional(url):
     # Para contenido que puede estar bloqueado para el estudiante (módulos aún
     # no liberados, quizzes ocultos): si Canvas lo niega, se sigue sin él.
-    resp = requests.get(url, headers=CANVAS_HEADERS)
+    resp = canvas.get(url, headers=CANVAS_HEADERS, timeout=CANVAS_TIMEOUT)
     if resp.status_code in (401, 403, 404):
         return None
     resp.raise_for_status()
@@ -284,11 +382,6 @@ def find_existing_page(data_source_id, canvas_id):
     return result["results"][0] if result["results"] else None
 
 
-def get_notion_status(page):
-    status = (page.get("properties", {}).get("Status") or {}).get("status")
-    return status["name"] if status else None
-
-
 def property_value(prop):
     # Normaliza una propiedad (tal como la devuelve Notion o como la mandamos)
     # a un valor comparable.
@@ -316,9 +409,19 @@ def property_value(prop):
     return None
 
 
+def select_value(name):
+    # Las opciones de un select de Notion no admiten comas ni más de 100 caracteres.
+    name = re.sub(r"\s*,\s*", " - ", name or "").strip()[:100].strip()
+    return {"select": {"name": name} if name else None}
+
+
+def type_properties(type_name):
+    return {"Type": select_value(type_name), "Category": select_value(CATEGORIES.get(type_name))}
+
+
 def update_page(page, properties):
     # Solo escribe lo que cambió. Reescribir todo en cada corrida gasta llamadas
-    # a la API y marca cada página como editada cada 3 horas.
+    # a la API y marca cada página como editada cada 4 horas.
     current = page.get("properties", {})
     changed = {
         name: value
@@ -331,19 +434,18 @@ def update_page(page, properties):
 
 
 def submission_label(assignment):
+    submission = assignment.get("submission") or {}
+    if submission.get("missing"):
+        return "Faltante"
+    # Calificado gana sobre el resto: también cuenta lo entregado tarde y lo que
+    # se califica sin entrega en Canvas (exámenes en papel, exposiciones).
+    if submission.get("workflow_state") == "graded":
+        return "Calificado"
     types = set(assignment.get("submission_types") or [])
     if not types or types <= {"none", "on_paper"}:
         return "No aplica"
-    submission = assignment.get("submission") or {}
-    state = submission.get("workflow_state")
-    if submission.get("missing"):
-        return "Faltante"
     if submission.get("submitted_at"):
-        if submission.get("late"):
-            return "Tarde"
-        return "Calificado" if state == "graded" else "Entregado"
-    if state == "graded":
-        return "Calificado"
+        return "Tarde" if submission.get("late") else "Entregado"
     return "Sin entregar"
 
 
@@ -371,18 +473,37 @@ def upload_to_notion(filename, content, content_type):
     return upload["id"]
 
 
-def sync_pdf(page_id, item):
-    # Copia el PDF de Canvas dentro de la página de Notion para que Notion AI
-    # pueda leerlo. Se sube una sola vez: si la página ya tiene un PDF, no se toca.
-    # Devuelve True si copió el PDF.
+def pdf_version(file_info):
+    # Si el profesor reemplaza el archivo cambia el id, la fecha o el tamaño.
+    modified = file_info.get("modified_at") or file_info.get("updated_at")
+    return f"{file_info.get('id')}:{modified}:{file_info.get('size')}"
+
+
+def sync_pdf(page, item):
+    # Copia el PDF de Canvas dentro de la página de Notion y lo vuelve a copiar
+    # si el profesor lo actualiza. "PDF Canvas" guarda "versión|id del bloque",
+    # así solo se reemplaza el bloque que puso el script, nunca otro PDF que haya
+    # agregado el estudiante. Devuelve True si copió el PDF.
+    page_id = page["id"]
     try:
-        children = notion.blocks.children.list(block_id=page_id, page_size=50)["results"]
-        if any(block["type"] == "pdf" for block in children):
-            return False
         file_info = canvas_get_optional(item["url"])
         if not file_info or file_info.get("content-type") != "application/pdf" or not file_info.get("url"):
             return False
-        resp = requests.get(file_info["url"], headers=CANVAS_HEADERS)
+        version = pdf_version(file_info)
+        stored = property_value(page.get("properties", {}).get("PDF Canvas")) or ""
+        stored_version, _, old_block_id = stored.partition("|")
+        if stored_version == version:
+            return False
+
+        children = notion.blocks.children.list(block_id=page_id, page_size=100)["results"]
+        if not stored:
+            # PDF copiado antes de que se guardara la versión: se toma como actual.
+            existing_pdf = next((block for block in children if block["type"] == "pdf"), None)
+            if existing_pdf:
+                save_pdf_version(page_id, version, existing_pdf["id"])
+                return False
+
+        resp = canvas.get(file_info["url"], headers=CANVAS_HEADERS, timeout=CANVAS_TIMEOUT)
         resp.raise_for_status()
         filename = file_info.get("display_name") or file_info.get("filename") or "archivo.pdf"
         upload_id = upload_to_notion(filename, resp.content, "application/pdf")
@@ -395,11 +516,26 @@ def sync_pdf(page_id, item):
                     "heading_2": {"rich_text": [{"type": "text", "text": {"content": "✍️ Mis notas"}}]},
                 }
             )
-        notion.blocks.children.append(block_id=page_id, children=blocks)
+        replaces = any(block["id"] == old_block_id for block in children)
+        if replaces:
+            position = {"type": "after_block", "after_block": {"id": old_block_id}}
+        else:
+            position = {"type": "start"}
+        # `position` es de la versión nueva de la API, igual que los endpoints de markdown.
+        added = notion_md.blocks.children.append(block_id=page_id, children=blocks, position=position)
+        new_block = next(block for block in added["results"] if block["type"] == "pdf")
+        save_pdf_version(page_id, version, new_block["id"])
+        if replaces:
+            notion.blocks.delete(block_id=old_block_id)
         return True
     except (APIResponseError, requests.RequestException) as error:
         warn(f"No se pudo copiar el PDF a {page_id}", error)
         return False
+
+
+def save_pdf_version(page_id, version, block_id):
+    value = {"rich_text": [{"text": {"content": f"{version}|{block_id}"}}]}
+    notion.pages.update(page_id=page_id, properties={"PDF Canvas": value})
 
 
 def build_canvas_link(html_url):
@@ -582,39 +718,66 @@ def sync_page_details(page_id, details_md):
         return False
 
 
-def mark_canvas_complete(item):
-    # Refleja un "Done" puesto en Notion de vuelta a Canvas, usando el mismo
+def set_canvas_complete(item, complete):
+    # Refleja en Canvas lo que se marcó o desmarcó en Notion, usando el mismo
     # mecanismo que el checkbox de "marcar como hecho" en el To-Do de Canvas.
     # Nunca toca la entrega/calificación real, solo este flag del planner.
+    # Devuelve False si Canvas no lo aceptó: se vuelve a intentar en la próxima corrida.
     override = item.get("planner_override") or {}
     payload = {
         "plannable_type": item["plannable_type"],
         "plannable_id": item["plannable_id"],
-        "marked_complete": True,
+        "marked_complete": complete,
     }
-    if override.get("id"):
-        url = f"https://{CANVAS_DOMAIN}/api/v1/planner/overrides/{override['id']}"
-        resp = requests.put(url, headers=CANVAS_HEADERS, json=payload)
-    else:
-        url = f"https://{CANVAS_DOMAIN}/api/v1/planner/overrides"
-        resp = requests.post(url, headers=CANVAS_HEADERS, json=payload)
-    resp.raise_for_status()
+    url = f"https://{CANVAS_DOMAIN}/api/v1/planner/overrides"
+    try:
+        if override.get("id"):
+            resp = canvas.put(
+                f"{url}/{override['id']}", headers=CANVAS_HEADERS, json=payload, timeout=CANVAS_TIMEOUT
+            )
+        else:
+            resp = canvas.post(url, headers=CANVAS_HEADERS, json=payload, timeout=CANVAS_TIMEOUT)
+        resp.raise_for_status()
+        return True
+    except requests.RequestException as error:
+        warn("No se pudo actualizar el To-Do de Canvas", error)
+        return False
+
+
+def is_done_in_canvas(item, delivered):
+    # Igual que el To-Do de Canvas: manda lo que marcó el estudiante y, si nunca
+    # marcó nada, cuenta como hecho lo que ya entregó.
+    override = item.get("planner_override") or {}
+    if override.get("marked_complete") is not None:
+        return bool(override["marked_complete"])
+    return delivered
+
+
+def merge_done(current, canvas_done, delivered):
+    # Decide si el item queda hecho comparando con lo último que se sincronizó
+    # ("Hecho en Canvas"): el lado que cambió desde entonces es el que manda.
+    was_delivered = property_value(current.get("Entrega")) in DELIVERED_LABELS
+    if delivered and not was_delivered:
+        return True  # se acaba de entregar
+    last_synced = bool(property_value(current.get("Hecho en Canvas")))
+    notion_done = property_value(current.get("Status")) == "Done"
+    return notion_done if notion_done != last_synced else canvas_done
 
 
 def upsert_item(data_source_id, item, assignments):
+    # Devuelve True si el item ya no está pendiente (entregado o marcado como hecho).
     plannable = item.get("plannable") or {}
     canvas_id = f'{item["plannable_type"]}-{item["plannable_id"]}'
-    canvas_complete = bool((item.get("planner_override") or {}).get("marked_complete"))
 
     properties = {
         "Name": {"title": [{"text": {"content": plannable.get("title", "Sin título")}}]},
-        "Type": {"select": {"name": item["plannable_type"].replace("_", " ").title()}},
-        "Course": {"select": {"name": item.get("context_name") or "General"}},
+        **type_properties(item["plannable_type"].replace("_", " ").title()),
+        "Course": select_value(item.get("context_name") or "General"),
         "Canvas ID": {"rich_text": [{"text": {"content": canvas_id}}]},
         "Canvas Link": {"url": build_canvas_link(item.get("html_url"))},
+        # Siempre se manda, aunque esté vacía: así se borra si el profesor la quita.
+        "Due Date": {"date": {"start": item["plannable_date"]} if item.get("plannable_date") else None},
     }
-    if item.get("plannable_date"):
-        properties["Due Date"] = {"date": {"start": item["plannable_date"]}}
 
     # Tareas, quizzes y discusiones calificadas: la nota sale de la tarea asociada.
     assignment = assignments.get((item["plannable_type"], item["plannable_id"])) or {}
@@ -637,36 +800,28 @@ def upsert_item(data_source_id, item, assignments):
             percent = submission["score"] / assignment["points_possible"] * 100
             properties["Nota %"] = {"number": round(percent, 2)}
 
-    delivered = False
+    label = submission_label(assignment) if assignment else None
+    delivered = label in DELIVERED_LABELS
     if assignment:
-        label = submission_label(assignment)
         properties["Entrega"] = {"select": {"name": label}}
-        delivered = label in ("Entregado", "Tarde", "Calificado")
         if assignment.get("points_possible") is not None:
             properties["Puntos"] = {"number": assignment["points_possible"]}
-    # Entregado en Canvas (o marcado en su To-Do) cuenta como hecho.
-    done_in_canvas = canvas_complete or delivered
 
     existing = find_existing_page(data_source_id, canvas_id)
-    changed = False
+    canvas_done = is_done_in_canvas(item, delivered)
 
+    current = existing["properties"] if existing else {}
+    done = merge_done(current, canvas_done, delivered)
+    if done == canvas_done or set_canvas_complete(item, done):
+        properties["Hecho en Canvas"] = {"checkbox": done}
+        if done != (property_value(current.get("Status")) == "Done"):
+            properties["Status"] = {"status": {"name": "Done" if done else "Not started"}}
+
+    changed = False
     if existing:
-        notion_done = get_notion_status(existing) == "Done"
-        if notion_done and not canvas_complete:
-            # Notion -> Canvas: el estudiante lo marcó "Done" en Notion.
-            mark_canvas_complete(item)
-        elif done_in_canvas and not notion_done:
-            # Canvas -> Notion: se entregó o se marcó como hecho en Canvas.
-            properties["Status"] = {"status": {"name": "Done"}}
         page = existing
         changed = update_page(existing, properties)
-    elif is_stale(item.get("plannable_date"), done_in_canvas):
-        # Ya se archivó en una corrida anterior (o se archivaría al final de
-        # esta): el planner lo sigue devolviendo, pero no se vuelve a crear.
-        return
     else:
-        if done_in_canvas:
-            properties["Status"] = {"status": {"name": "Done"}}
         page = notion.pages.create(
             parent={"type": "data_source_id", "data_source_id": data_source_id},
             properties=properties,
@@ -674,6 +829,7 @@ def upsert_item(data_source_id, item, assignments):
 
     details_changed = sync_page_details(page["id"], planner_item_details(item, assignments))
     count_change(existing, changed, details_changed)
+    return done or delivered
 
 
 def upsert_announcement(data_source_id, announcement, course_names):
@@ -683,8 +839,8 @@ def upsert_announcement(data_source_id, announcement, course_names):
 
     properties = {
         "Name": {"title": [{"text": {"content": announcement.get("title", "Sin título")}}]},
-        "Type": {"select": {"name": "Announcement"}},
-        "Course": {"select": {"name": course_names.get(course_id, "General")}},
+        **type_properties("Announcement"),
+        "Course": select_value(course_names.get(course_id, "General")),
         "Canvas ID": {"rich_text": [{"text": {"content": canvas_id}}]},
         "Canvas Link": {"url": build_canvas_link(announcement.get("html_url"))},
     }
@@ -711,16 +867,17 @@ def upsert_announcement(data_source_id, announcement, course_names):
     count_change(existing, changed, details_changed)
 
 
-def upsert_module_resource(data_source_id, course_id, item, course_names):
+def upsert_module_resource(data_source_id, course_id, module_name, item, course_names):
     canvas_id = f'module_item-{item["id"]}'
     link = item.get("html_url") or item.get("external_url")
 
     properties = {
         "Name": {"title": [{"text": {"content": item.get("title", "Sin título")}}]},
-        "Type": {"select": {"name": MODULE_RESOURCE_TYPE_LABELS.get(item.get("type"), "Resource")}},
-        "Course": {"select": {"name": course_names.get(course_id, "General")}},
+        **type_properties(MODULE_RESOURCE_TYPE_LABELS.get(item.get("type"), "Resource")),
+        "Course": select_value(course_names.get(course_id, "General")),
         "Canvas ID": {"rich_text": [{"text": {"content": canvas_id}}]},
         "Canvas Link": {"url": build_canvas_link(link)},
+        "Módulo": select_value(module_name),
     }
 
     existing = find_existing_page(data_source_id, canvas_id)
@@ -745,7 +902,7 @@ def upsert_module_resource(data_source_id, course_id, item, course_names):
                 page["id"], details_markdown(canvas_page.get("body"), heading="Contenido")
             )
     elif item.get("type") == "File" and item.get("url"):
-        content_changed = sync_pdf(page["id"], item)
+        content_changed = sync_pdf(page, item)
     count_change(existing, changed, content_changed)
 
 
@@ -763,8 +920,8 @@ def upsert_course_grade(data_source_id, course_id, course_name, course_grades):
     canvas_id = f"course_grade-{course_id}"
     properties = {
         "Name": {"title": [{"text": {"content": f"Nota general: {course_name}"}}]},
-        "Type": {"select": {"name": "Course Grade"}},
-        "Course": {"select": {"name": course_name}},
+        **type_properties("Course Grade"),
+        "Course": select_value(course_name),
         "Canvas ID": {"rich_text": [{"text": {"content": canvas_id}}]},
         "Canvas Link": {"url": build_canvas_link(grade.get("html_url"))},
         "Grade": {"rich_text": [{"text": {"content": text}}]},
@@ -784,57 +941,48 @@ def upsert_course_grade(data_source_id, course_id, course_name, course_grades):
         count_change(existing)
 
 
-def is_stale(due_date, done):
-    # Mismo criterio que archive_stale_items, para un item que aún no está en Notion.
-    if not due_date:
-        return False
-    due = datetime.fromisoformat(due_date.replace("Z", "+00:00")).astimezone(timezone.utc).date()
-    today = datetime.now(timezone.utc).date()
-    return (done and due < today) or due < today - timedelta(days=ARCHIVE_OVERDUE_AFTER_DAYS)
-
-
-def archive_stale_items(data_source_id):
-    today = datetime.now(timezone.utc).date().isoformat()
-    grace_cutoff = (
-        datetime.now(timezone.utc).date() - timedelta(days=ARCHIVE_OVERDUE_AFTER_DAYS)
-    ).isoformat()
-
-    # Se archiva lo vencido y ya hecho de inmediato, y lo vencido sin hacer
-    # después del periodo de gracia (para no perder de vista lo no entregado
-    # demasiado pronto, pero tampoco acumularlo para siempre).
-    stale_filter = {
-        "or": [
-            {
-                "and": [
-                    {"property": "Due Date", "date": {"before": today}},
-                    {"property": "Status", "status": {"equals": "Done"}},
-                ]
+def send_alert(kind, title, message, once=False):
+    # Crea una fila en la base de alertas; Notion la manda como notificación.
+    # Best-effort: que falle un aviso no debe tumbar el sync. Con once=True no se
+    # repite si ya hay una alerta con el mismo título.
+    if not ALERTS_DATABASE_ID:
+        return
+    try:
+        database = notion.databases.retrieve(database_id=ALERTS_DATABASE_ID)
+        data_source_id = database["data_sources"][0]["id"]
+        if once:
+            same_title = {"property": "Alerta", "title": {"equals": title}}
+            if notion.data_sources.query(data_source_id=data_source_id, filter=same_title)["results"]:
+                return
+        notion.pages.create(
+            parent={"type": "data_source_id", "data_source_id": data_source_id},
+            properties={
+                "Alerta": {"title": [{"text": {"content": title}}]},
+                "Tipo": {"select": {"name": kind}},
+                "Mensaje": {"rich_text": [{"text": {"content": message}}]},
+                "Fecha": {"date": {"start": datetime.now(timezone.utc).isoformat(timespec="seconds")}},
             },
-            {"property": "Due Date", "date": {"before": grace_cutoff}},
-        ]
-    }
+        )
+    except (HTTPResponseError, RequestTimeoutError, httpx.HTTPError) as error:
+        warn("No se pudo enviar la alerta", error)
 
-    archived_count = 0
-    cursor = None
-    while True:
-        kwargs = {"data_source_id": data_source_id, "filter": stale_filter}
-        if cursor:
-            kwargs["start_cursor"] = cursor
-        result = notion.data_sources.query(**kwargs)
-        for page in result["results"]:
-            notion.pages.update(page_id=page["id"], archived=True)
-            archived_count += 1
-        if not result.get("has_more"):
-            break
-        cursor = result.get("next_cursor")
 
-    stats["archived"] = archived_count
-    print(f"{archived_count} items archivados (vencidos)")
+def remind_token_expiry():
+    if not CANVAS_TOKEN_EXPIRES:
+        return
+    try:
+        alert = token_expiry_alert(CANVAS_TOKEN_EXPIRES.strip(), datetime.now(local_timezone()).date())
+    except ValueError as error:
+        warn("CANVAS_TOKEN_EXPIRES no tiene el formato AAAA-MM-DD", error)
+        return
+    if alert:
+        send_alert("Token", *alert, once=True)
 
 
 def run():
     data_source_id = get_data_source_id()
     ensure_schema(data_source_id)
+    remind_token_expiry()
 
     courses = fetch_active_courses()
     course_names = {course["id"]: course.get("name", "General") for course in courses}
@@ -845,8 +993,19 @@ def run():
 
     items = fetch_planner_items()
     print(f"{len(items)} items encontrados en Canvas Planner")
-    for item in items:
-        upsert_item(data_source_id, item, assignments)
+    undated = fetch_undated_items(items, assignments, course_names)
+    print(f"{len(undated)} tareas sin fecha de entrega")
+    pending = []
+    for item in items + undated:
+        done = upsert_item(data_source_id, item, assignments)
+        if not done and item["plannable_type"] in ("assignment", "quiz", "discussion_topic"):
+            name = (item.get("plannable") or {}).get("title") or "Sin título"
+            pending.append((name, item.get("context_name") or "General", item.get("plannable_date")))
+
+    # Antes que anuncios y módulos: si algo de eso falla, la alerta ya salió.
+    alert = due_soon_alert(pending, datetime.now(local_timezone()))
+    if alert:
+        send_alert("Entregas", *alert)
 
     announcements = fetch_announcements(course_ids)
     print(f"{len(announcements)} anuncios encontrados en cursos activos")
@@ -855,19 +1014,17 @@ def run():
 
     resources = fetch_module_resources(course_ids)
     print(f"{len(resources)} recursos de módulos encontrados")
-    for course_id, item in resources:
-        upsert_module_resource(data_source_id, course_id, item, course_names)
+    for course_id, module_name, item in resources:
+        upsert_module_resource(data_source_id, course_id, module_name, item, course_names)
 
     for course_id, course_name in course_names.items():
         upsert_course_grade(data_source_id, course_id, course_name, course_grades)
-
-    archive_stale_items(data_source_id)
 
 
 def summary():
     return (
         f"{stats['created']} nuevos · {stats['updated']} actualizados · "
-        f"{stats['archived']} archivados · {stats['warnings']} avisos"
+        f"{stats['warnings']} avisos"
     )
 
 
@@ -882,11 +1039,14 @@ def main():
             updated=stats["updated"],
             result=f"Falló: {error_label(error)}. Hasta ese punto: {summary()}.",
         )
+        # Sin este aviso, no recibir alertas se confundiría con no tener entregas.
+        hint = " Probablemente venció el token de Canvas." if "HTTPError 401" in error_label(error) else ""
+        send_alert("Error", "Falló el sync de Canvas", f"{error_label(error)}.{hint}")
         raise
 
     if stats["warnings"]:
         state = "Completado con avisos"
-    elif stats["created"] or stats["updated"] or stats["archived"]:
+    elif stats["created"] or stats["updated"]:
         state = "Éxito con cambios"
     else:
         state = "Éxito sin cambios"
