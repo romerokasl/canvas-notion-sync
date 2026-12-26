@@ -176,3 +176,53 @@ Pruebas (sin red ni tokens): `pip install pytest && python -m pytest tests`.
   - Canvas → Notion: si marcas o desmarcas el item en el To-Do de Canvas, `Status` pasa a `Done` o a `Not started`.
   - Notion → Canvas: si pones `Status = Done` o se lo quitas, se marca o desmarca en el To-Do de Canvas (`POST/PUT /api/v1/planner/overrides`).
   - Fuera de ese flag, el resto de los campos siguen siendo de un solo sentido: Canvas → Notion. Las notas son de solo lectura (Canvas → Notion), nunca se escriben calificaciones de vuelta.
+
+## UPGRADES
+
+Este fork parte del repo original de [SantiMerino](https://github.com/SantiMerino/canvas-notion-sync), que ya sincronizaba tareas, anuncios, módulos, notas, rúbricas y PDFs, y ya tenía el botón de Notion y el estado del sync. Esto es lo que cambia respecto a esa versión.
+
+### Agregado
+
+- **Alertas al teléfono** ([alerts.py](alerts.py)): lo que vence hoy o mañana (se repite en cada corrida hasta que se haga), fallos del sync y un aviso una semana antes de que venza el token de Canvas, con los datos para renovarlo.
+- **Resumen diario y reporte semanal** ([reports.py](reports.py), [llm.py](llm.py)): Python calcula los datos y Qwen los redacta.
+- **Desmarcar también se sincroniza**: antes solo viajaba el "hecho"; ahora marcar y desmarcar funciona en ambos sentidos.
+- **Tareas sin fecha de entrega**, que el planner de Canvas no devuelve.
+- **Columnas nuevas**: `Category`, `Módulo`, `Created At`, `Completed At`, `Graded At`, `Days to Complete`, y dos internas del sync (`Hecho en Canvas`, `PDF Canvas`).
+- **Reintentos y timeout** en las llamadas a Canvas, y más reintentos cuando Notion limita la velocidad.
+- **Pruebas** ([tests/test_sync.py](tests/test_sync.py)) con Canvas y Notion simulados, sin red ni tokens.
+
+### Cambiado
+
+- **Quién dispara el sync**: cron-job.org cada 4 horas, en vez del `schedule` de GitHub cada 3. GitHub se saltaba la mayoría de corridas y deshabilita los workflows programados tras 60 días sin commits.
+- **PDFs**: se vuelven a copiar si el profesor los actualiza; antes se copiaban una sola vez.
+- **`Calificado`**: también cubre lo entregado tarde y lo calificado sin entrega en línea.
+- **Fecha de entrega**: si el profesor la quita en Canvas, también se borra en Notion.
+- **Límite diario del botón**: de 8 a 14, porque las corridas de cron-job.org cuentan.
+- **Zona horaria por defecto** en el workflow: `America/El_Salvador`, en vez de UTC.
+
+### Eliminado
+
+- **El archivado automático** y su variable `ARCHIVE_OVERDUE_AFTER_DAYS`: las tareas viejas se quedan como historial para hacer gráficos. De paso se corrige que un anuncio marcado `Done` se archivara y se volviera a crear en cada corrida.
+- **Las columnas para Notion AI** (`Resumen`, `Esfuerzo (h)`, `Revisar con IA`): el script ya no las crea.
+- **El `schedule` de GitHub Actions.**
+
+### Servicios de terceros
+
+| Servicio | Para qué | ¿Nuevo? | Costo |
+|---|---|---|---|
+| [cron-job.org](https://cron-job.org) | Disparar el sync cada 4 horas | Sí | Gratis |
+| [OpenRouter](https://openrouter.ai) con `qwen/qwen3.7-flash` | Redactar los reportes (opcional) | Sí | Menos de 1 centavo de dólar al mes, estimado |
+| Automatizaciones de Notion | Mandar las alertas al teléfono | Sí | Según el plan de Notion |
+| GitHub Actions | Correr el sync | No | Gratis en repos públicos |
+| Vercel | Botón "Sincronizar ahora" (opcional) | No | — |
+
+Con OpenRouter activado, los nombres de tareas y cursos, las notas y el texto de los anuncios recientes salen hacia ese servicio. Sin la llave, los reportes llegan igual, sin redactar y sin enviar nada.
+
+### Antes de usarlo en otra cuenta o hacer merge
+
+- **Valores de este fork**: cambia `romerokasl/canvas-notion-sync` por tu repo en la URL de cron-job.org, en [alerts.py](alerts.py) (comando para renovar el token) y en [api/trigger.py](api/trigger.py) (o usa la variable `GITHUB_REPO` en Vercel).
+- **Sin cron-job.org no hay corridas automáticas**: configúralo antes de quitar el `schedule`.
+- **Si ya tenías una base con tareas archivadas**: como ya no se archiva, las que Canvas siga devolviendo se volverán a crear.
+- **Secrets y variables nuevos**, todos opcionales: `OPENROUTER_API_KEY` (secret), `ALERTS_DATABASE_ID`, `CANVAS_TOKEN_EXPIRES` y `OPENROUTER_MODEL` (variables).
+- **Cada estudiante necesita su propia copia**: el sync usa un solo token de Canvas y una sola base de Notion.
+- **Aún sin probar con cuentas reales**: la redacción de Qwen y el marcado y desmarcado entre Notion y Canvas. Sí pasaron las pruebas simuladas.
