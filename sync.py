@@ -7,12 +7,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 import requests
 from notion_client import APIResponseError, Client
+from notion_client.client import RetryOptions
 from notion_client.errors import HTTPResponseError, RequestTimeoutError
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+import llm
+import reports
 import sync_status
-from alerts import due_soon_alert, token_expiry_alert
+from alerts import MAX_TEXT, due_soon_alert, shorten, token_expiry_alert
 from notion_markdown import escape_text, html_to_notion_markdown
 
 CANVAS_DOMAIN = os.environ["CANVAS_DOMAIN"]  # ej. tuescuela.instructure.com
@@ -35,6 +38,10 @@ ALERTS_DATABASE_ID = os.environ.get("ALERTS_DATABASE_ID")
 # Fecha (AAAA-MM-DD) en que vence el primer CANVAS_TOKEN. Desde ahí el aviso para
 # renovarlo se repite solo (ver alerts.py).
 CANVAS_TOKEN_EXPIRES = os.environ.get("CANVAS_TOKEN_EXPIRES")
+
+# Qwen redacta el resumen diario y el semanal. Sin la llave se mandan solo los datos.
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL") or "qwen/qwen3.7-flash"
 
 CANVAS_HEADERS = {"Authorization": f"Bearer {CANVAS_TOKEN}"}
 
@@ -142,10 +149,13 @@ def count_change(existing, *changes):
         stats["updated"] += 1
 
 
-notion = Client(auth=NOTION_TOKEN)
+# Notion limita la velocidad de las llamadas; con los 2 reintentos por defecto, un
+# momento cargado podía tumbar la corrida.
+NOTION_RETRY = RetryOptions(max_retries=6)
+notion = Client(auth=NOTION_TOKEN, retry=NOTION_RETRY)
 # Los endpoints de markdown (/v1/pages/:id/markdown) solo existen desde esta
 # versión de la API; el resto del script se queda en la versión por defecto.
-notion_md = Client(auth=NOTION_TOKEN, notion_version="2026-03-11")
+notion_md = Client(auth=NOTION_TOKEN, retry=NOTION_RETRY, notion_version="2026-03-11")
 
 
 def get_data_source_id():
@@ -191,6 +201,10 @@ REQUIRED_PROPERTIES = {
         }
     },
     "Módulo": {"select": {}},
+    # Cuándo se creó la tarea en Canvas, cuándo la completaste y cuándo la calificaron.
+    "Created At": {"date": {}},
+    "Completed At": {"date": {}},
+    "Graded At": {"date": {}},
     # Memoria del sync, no son para editar a mano: el último "hecho" acordado
     # entre Notion y Canvas, y la versión del PDF copiado.
     "Hecho en Canvas": {"checkbox": {}},
@@ -204,6 +218,9 @@ TASK_TYPES_FORMULA = (
 # Fórmulas: se calculan solas en Notion (gratis y siempre al día), por eso no
 # las escribe el script. Van después del resto porque dependen de "Entrega".
 FORMULA_PROPERTIES = {
+    "Days to Complete": {
+        "formula": {"expression": 'dateBetween(prop("Completed At"), prop("Created At"), "days")'}
+    },
     "Días restantes": {"formula": {"expression": 'dateBetween(prop("Due Date"), now(), "days")'}},
     "Urgencia": {
         "formula": {
@@ -764,8 +781,25 @@ def merge_done(current, canvas_done, delivered):
     return notion_done if notion_done != last_synced else canvas_done
 
 
+def date_value(start):
+    return {"date": {"start": start} if start else None}
+
+
+def completed_at(current, item, submission, done, delivered):
+    # Lo entregado usa la fecha de entrega. Lo marcado a mano, la fecha en que se
+    # marcó. Lo calificado sin entrega en línea (papel) no tiene fecha conocida.
+    if submission.get("submitted_at"):
+        return submission["submitted_at"]
+    if not done or delivered:
+        return None
+    previous = ((current.get("Completed At") or {}).get("date") or {}).get("start")
+    override = item.get("planner_override") or {}
+    marked = override.get("updated_at") if override.get("marked_complete") else None
+    return previous or marked or datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 def upsert_item(data_source_id, item, assignments):
-    # Devuelve True si el item ya no está pendiente (entregado o marcado como hecho).
+    # Devuelve los datos de la tarea para las alertas y los reportes.
     plannable = item.get("plannable") or {}
     canvas_id = f'{item["plannable_type"]}-{item["plannable_id"]}'
 
@@ -816,6 +850,10 @@ def upsert_item(data_source_id, item, assignments):
         properties["Hecho en Canvas"] = {"checkbox": done}
         if done != (property_value(current.get("Status")) == "Done"):
             properties["Status"] = {"status": {"name": "Done" if done else "Not started"}}
+    completed = completed_at(current, item, submission, done, delivered)
+    properties["Created At"] = date_value(assignment.get("created_at"))
+    properties["Completed At"] = date_value(completed)
+    properties["Graded At"] = date_value(submission.get("graded_at") if label == "Calificado" else None)
 
     changed = False
     if existing:
@@ -829,13 +867,28 @@ def upsert_item(data_source_id, item, assignments):
 
     details_changed = sync_page_details(page["id"], planner_item_details(item, assignments))
     count_change(existing, changed, details_changed)
-    return done or delivered
+    return reports.Task(
+        name=plannable.get("title") or "Sin título",
+        course=item.get("context_name") or "General",
+        done=done or delivered,
+        label=label,
+        due=reports.parse_date(item.get("plannable_date")),
+        created=reports.parse_date(assignment.get("created_at")),
+        completed=reports.parse_date(completed),
+        graded=reports.parse_date(submission.get("graded_at")),
+        score=submission.get("score"),
+        points=assignment.get("points_possible"),
+    )
+
+
+def announcement_course(announcement):
+    context_code = announcement.get("context_code", "")
+    return int(context_code.split("_", 1)[1]) if context_code.startswith("course_") else None
 
 
 def upsert_announcement(data_source_id, announcement, course_names):
     canvas_id = f'announcement-{announcement["id"]}'
-    context_code = announcement.get("context_code", "")
-    course_id = int(context_code.split("_", 1)[1]) if context_code.startswith("course_") else None
+    course_id = announcement_course(announcement)
 
     properties = {
         "Name": {"title": [{"text": {"content": announcement.get("title", "Sin título")}}]},
@@ -941,30 +994,84 @@ def upsert_course_grade(data_source_id, course_id, course_name, course_grades):
         count_change(existing)
 
 
-def send_alert(kind, title, message, once=False):
+def alerts_source():
+    return notion.databases.retrieve(database_id=ALERTS_DATABASE_ID)["data_sources"][0]["id"]
+
+
+def alert_exists(title):
+    same_title = {"property": "Alerta", "title": {"equals": title}}
+    return bool(notion.data_sources.query(data_source_id=alerts_source(), filter=same_title)["results"])
+
+
+def text_blocks(text):
+    # Un párrafo por línea; Notion acepta hasta 100 bloques por llamada.
+    return [
+        {"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": line[:MAX_TEXT]}}]}}
+        for line in text.splitlines()
+        if line.strip()
+    ][:100]
+
+
+NOTION_ERRORS = (HTTPResponseError, RequestTimeoutError, httpx.HTTPError)
+
+
+def send_alert(kind, title, message, once=False, detail=""):
     # Crea una fila en la base de alertas; Notion la manda como notificación.
     # Best-effort: que falle un aviso no debe tumbar el sync. Con once=True no se
-    # repite si ya hay una alerta con el mismo título.
+    # repite si ya hay una alerta con el mismo título. detail va dentro de la página.
     if not ALERTS_DATABASE_ID:
         return
     try:
-        database = notion.databases.retrieve(database_id=ALERTS_DATABASE_ID)
-        data_source_id = database["data_sources"][0]["id"]
-        if once:
-            same_title = {"property": "Alerta", "title": {"equals": title}}
-            if notion.data_sources.query(data_source_id=data_source_id, filter=same_title)["results"]:
-                return
+        if once and alert_exists(title):
+            return
         notion.pages.create(
-            parent={"type": "data_source_id", "data_source_id": data_source_id},
+            parent={"type": "data_source_id", "data_source_id": alerts_source()},
             properties={
                 "Alerta": {"title": [{"text": {"content": title}}]},
                 "Tipo": {"select": {"name": kind}},
-                "Mensaje": {"rich_text": [{"text": {"content": message}}]},
+                "Mensaje": {"rich_text": [{"text": {"content": shorten(message, MAX_TEXT)}}]},
                 "Fecha": {"date": {"start": datetime.now(timezone.utc).isoformat(timespec="seconds")}},
             },
+            children=text_blocks(detail),
         )
-    except (HTTPResponseError, RequestTimeoutError, httpx.HTTPError) as error:
+    except NOTION_ERRORS as error:
         warn("No se pudo enviar la alerta", error)
+
+
+def write_with_qwen(prompt, facts):
+    # Devuelve None si no hay llave o si Qwen falla: el reporte sale igual, sin redactar.
+    if not OPENROUTER_API_KEY:
+        return None
+    try:
+        return llm.chat(OPENROUTER_API_KEY, OPENROUTER_MODEL, prompt, f"DATOS\n\n{facts}")
+    except RuntimeError as error:
+        warn(f"Qwen no respondió ({error})")
+        return None
+
+
+def send_reports(tasks, announcements, course_grades, now):
+    # Resumen diario desde las 8:00 y reporte semanal los domingos desde las 20:00,
+    # una sola vez cada uno: el título lleva la fecha y se busca antes de llamar a Qwen.
+    if not ALERTS_DATABASE_ID:
+        return
+    try:
+        title = reports.daily_title(now)
+        if title and not alert_exists(title):
+            facts = reports.daily_facts(tasks, announcements, now)
+            if facts:
+                message = write_with_qwen(reports.DAILY_PROMPT, f"Hoy es {now:%d/%m/%Y}.\n\n{facts}")
+                send_alert("Resumen diario", title, message or facts, detail=facts)
+
+        period = reports.weekly_period(now)
+        if period and not alert_exists(reports.weekly_title(*period)):
+            facts = reports.weekly_facts(tasks, course_grades, *period)
+            if facts:
+                numbers, detail = facts
+                comment = write_with_qwen(reports.WEEKLY_PROMPT, f"{numbers}\n\n{detail}")
+                message = f"{numbers}\n\n{comment}" if comment else numbers
+                send_alert("Reporte semanal", reports.weekly_title(*period), message, detail=detail)
+    except NOTION_ERRORS as error:
+        warn("No se pudieron revisar los reportes", error)
 
 
 def remind_token_expiry():
@@ -995,15 +1102,15 @@ def run():
     print(f"{len(items)} items encontrados en Canvas Planner")
     undated = fetch_undated_items(items, assignments, course_names)
     print(f"{len(undated)} tareas sin fecha de entrega")
-    pending = []
+    tasks = []
     for item in items + undated:
-        done = upsert_item(data_source_id, item, assignments)
-        if not done and item["plannable_type"] in ("assignment", "quiz", "discussion_topic"):
-            name = (item.get("plannable") or {}).get("title") or "Sin título"
-            pending.append((name, item.get("context_name") or "General", item.get("plannable_date")))
+        task = upsert_item(data_source_id, item, assignments)
+        if item["plannable_type"] in ("assignment", "quiz", "discussion_topic"):
+            tasks.append(task)
 
     # Antes que anuncios y módulos: si algo de eso falla, la alerta ya salió.
-    alert = due_soon_alert(pending, datetime.now(local_timezone()))
+    now = datetime.now(local_timezone())
+    alert = due_soon_alert([(task.name, task.course, task.due) for task in tasks if not task.done], now)
     if alert:
         send_alert("Entregas", *alert)
 
@@ -1011,6 +1118,14 @@ def run():
     print(f"{len(announcements)} anuncios encontrados en cursos activos")
     for announcement in announcements:
         upsert_announcement(data_source_id, announcement, course_names)
+        announcement["course"] = course_names.get(announcement_course(announcement), "General")
+
+    current_grades = [
+        (name, course_grades[course_id]["current_score"])
+        for course_id, name in course_names.items()
+        if (course_grades.get(course_id) or {}).get("current_score") is not None
+    ]
+    send_reports(tasks, announcements, current_grades, now)
 
     resources = fetch_module_resources(course_ids)
     print(f"{len(resources)} recursos de módulos encontrados")

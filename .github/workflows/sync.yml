@@ -33,6 +33,8 @@ jobs:
           SYNC_STATUS_DATABASE_ID: ${{ vars.SYNC_STATUS_DATABASE_ID }}
           ALERTS_DATABASE_ID: ${{ vars.ALERTS_DATABASE_ID }}
           CANVAS_TOKEN_EXPIRES: ${{ vars.CANVAS_TOKEN_EXPIRES }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
       # sync.py reporta su propio final (éxito o error); esto solo cubre lo que
       # no alcanza a reportar: falla de pip o corrida cancelada. Solo usa stdlib.
       - name: Reportar falla en Notion

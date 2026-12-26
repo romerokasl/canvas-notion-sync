@@ -5,7 +5,7 @@ Notion, y una automatización de Notion ("página añadida → enviar notificaci
 lo manda al teléfono. Mismo mecanismo que financesbot.
 """
 
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 # Notion rechaza textos de más de 2000 caracteres.
 MAX_TEXT = 1900
@@ -25,16 +25,16 @@ def shorten(text, limit):
 def due_soon_alert(tasks, now):
     """Aviso con las tareas pendientes que vencen hoy o mañana, o None si no hay.
 
-    tasks: lista de (nombre, curso, fecha ISO de Canvas) aún sin entregar.
+    tasks: lista de (nombre, curso, fecha de entrega) aún sin entregar.
     now: hora actual en la zona del estudiante; define qué es "hoy".
     """
     today = now.date()
     days = {today: "Hoy", today + timedelta(days=1): "Mañana"}
     due_soon = []
-    for name, course, due_date in tasks:
-        if not due_date:
+    for name, course, due in tasks:
+        if not due:
             continue
-        due = datetime.fromisoformat(due_date.replace("Z", "+00:00")).astimezone(now.tzinfo)
+        due = due.astimezone(now.tzinfo)
         if due.date() in days:
             due_soon.append((due, name, course))
     if not due_soon:

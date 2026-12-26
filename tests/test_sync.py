@@ -17,8 +17,10 @@ os.environ.update(
     ALERTS_DATABASE_ID="alerts", TIMEZONE="America/El_Salvador",
 )
 os.environ.pop("SYNC_STATUS_DATABASE_ID", None)
+os.environ.pop("OPENROUTER_API_KEY", None)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import reports  # noqa: E402
 import sync  # noqa: E402
 from alerts import due_soon_alert, token_expiry_alert  # noqa: E402
 
@@ -51,7 +53,7 @@ class FakeNotion:
         self.count += 1
         return f"id{self.count}"
 
-    def create(self, parent, properties):
+    def create(self, parent, properties, children=()):
         page = {
             "id": self.new_id(), "source": parent["data_source_id"], "properties": dict(properties),
         }
@@ -89,7 +91,14 @@ class FakeNotion:
         return found[0] if found else None
 
     def alerts(self):
-        return [p for p in self.pages_by_id.values() if p["source"] == "alerts"]
+        # Los reportes dependen de la hora en que corre la prueba; se prueban aparte.
+        return [
+            p for p in self.pages_by_id.values()
+            if p["source"] == "alerts" and self.value(p, "Tipo") in ("Entregas", "Error", "Token")
+        ]
+
+    def reports(self):
+        return [p for p in self.pages_by_id.values() if p["source"] == "alerts" and p not in self.alerts()]
 
 
 class World:
@@ -306,6 +315,7 @@ def test_alert_uses_local_day():
         ("Ayer", "C", "2026-12-25T05:59:59Z"),
         ("Sin fecha", "C", None),
     ]
+    tasks = [(name, course, reports.parse_date(due)) for name, course, due in tasks]
     title, message = due_soon_alert(tasks, now)
     assert title == "Hoy: Hoy · Mañana: Mañana"
     assert message.splitlines() == ["Hoy 23:59 · C · Hoy", "Mañana 23:59 · C · Mañana"]
@@ -376,3 +386,94 @@ def test_canvas_requests_retry_temporary_errors():
     finally:
         server.shutdown()
     assert codes == []
+
+
+SV = ZoneInfo("America/El_Salvador")
+SUNDAY = datetime(2026, 12, 27, 20, 1, tzinfo=SV)
+
+
+def sample_tasks():
+    def at(day, hour=12):
+        return datetime(2026, 12, day, hour, tzinfo=SV)
+
+    return [
+        reports.Task("Ensayo", "Física", True, "Calificado", due=at(26), created=at(20), completed=at(24),
+                     graded=at(26, 15), score=9, points=10),
+        reports.Task("Lab", "Física", True, "Tarde", due=at(23), created=at(22), completed=at(24)),
+        reports.Task("Guía", "Mate", False, "Sin entregar", due=at(26)),
+        reports.Task("Proyecto", "Mate", False, "Sin entregar", due=at(30)),
+        reports.Task("Vieja", "Mate", True, "Entregado", due=at(16), created=at(10), completed=at(15)),
+    ]
+
+
+def test_weekly_numbers():
+    start, end = reports.weekly_period(SUNDAY)
+    numbers, detail = reports.weekly_facts(sample_tasks(), [("Física", 91.25)], start, end)
+    assert numbers.splitlines() == [
+        "Completaste 2 (1 tarde); la semana anterior, 1.",
+        "Vencieron sin hacer: 1.",
+        "Te calificaron 1, promedio 90%.",
+        "De creada a completada: 3 días en promedio (de 2 a 4).",
+        "Las que hiciste a tiempo quedaron 2 días antes del límite, en promedio.",
+        "Próximos 7 días: 1 pendientes.",
+    ]
+    assert "Física · Ensayo: 9/10 (90%)" in detail and "Física · Lab · 2 días · tarde" in detail
+
+
+def test_weekly_period_boundaries():
+    assert reports.weekly_period(SUNDAY - timedelta(minutes=2)) is None
+    assert reports.weekly_period(SUNDAY) == reports.weekly_period(SUNDAY + timedelta(hours=20))
+    assert reports.weekly_period(SUNDAY + timedelta(hours=24)) is None
+
+
+def test_daily_facts():
+    announcements = [
+        {"title": "Parcial", "course": "Mate", "message": "<p>El <b>parcial</b> es el 30</p>", "posted_at": "2026-12-24T18:00:00Z"},
+        {"title": "Viejo", "message": "x", "posted_at": "2026-12-01T18:00:00Z"},
+    ]
+    facts = reports.daily_facts(sample_tasks(), announcements, SUNDAY.replace(hour=8))
+    assert "Física · Ensayo: hecha" in facts and "Mate · Guía: SIN HACER" in facts
+    assert "30/12 12:00 · Mate · Proyecto" in facts
+    assert "24/12 · Mate · Parcial: El parcial es el 30" in facts and "Viejo" not in facts
+    assert reports.daily_facts([], [], SUNDAY) is None
+    assert reports.daily_title(SUNDAY.replace(hour=4)) is None
+
+
+def test_reports_are_sent_once_and_survive_qwen_failure(world, monkeypatch):
+    calls = []
+
+    def chat(key, model, system, user):
+        calls.append(system)
+        if system == reports.WEEKLY_PROMPT:
+            raise RuntimeError("HTTP 402")
+        return "Hola"
+
+    monkeypatch.setattr(sync, "OPENROUTER_API_KEY", "x")
+    monkeypatch.setattr(sync.llm, "chat", chat)
+    for _ in range(2):
+        sync.send_reports(sample_tasks(), [], [], SUNDAY)
+    daily, weekly = world.notion.reports()
+    assert len(calls) == 2
+    assert world.notion.value(daily, "Mensaje") == "Hola"
+    assert world.notion.value(weekly, "Mensaje").startswith("Completaste 2")
+
+
+def test_completion_dates(world):
+    world.assignment["created_at"] = iso(NOW - timedelta(days=3))
+    world.run()
+    world.set_status("Done")
+    world.run()
+    marked = world.value("Completed At")
+    assert marked is not None and world.value("Created At") is not None
+    world.run()
+    assert world.value("Completed At") == marked and sync.stats["updated"] == 0
+    world.set_status("Not started")
+    world.run()
+    assert world.value("Completed At") is None
+    submitted = iso(NOW - timedelta(hours=5))
+    world.assignment["submission"] = {
+        "workflow_state": "graded", "submitted_at": submitted, "graded_at": iso(NOW), "score": 8
+    }
+    world.run()
+    assert world.value("Completed At") == sync.property_value({"date": {"start": submitted}})
+    assert world.value("Graded At") is not None and world.value("Status") == "Done"

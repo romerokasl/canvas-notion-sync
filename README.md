@@ -45,6 +45,19 @@ En cada corrida, si hay tareas, quizzes o discusiones sin entregar que vencen ho
    - Agrega también `CANVAS_TOKEN_EXPIRES` con la fecha en que vence tu primer token de Canvas (`AAAA-MM-DD`). El aviso para renovarlo llega una semana antes y se repite solo cada 83 días: si renuevas con cada aviso por 90 días, siempre llega una semana antes de vencer. No hay que cambiar la fecha. El aviso trae los datos para copiar en Canvas, incluida la nueva fecha de vencimiento.
 3. En Notion, agrega a la base una automatización: *página añadida → enviar notificación* a ti. Es lo que la manda al teléfono.
 
+## Resumen diario y reporte semanal (Qwen)
+
+Llegan por la misma base **Alertas Canvas**, dentro de las corridas normales ([reports.py](reports.py)). Python calcula los datos y Qwen, vía OpenRouter ([llm.py](llm.py)), los redacta. Si Qwen falla o no hay llave, llegan los mismos datos sin redactar.
+
+- **Resumen diario**, en la primera corrida desde las 8:00: qué vencía ayer y si lo hiciste, qué completaste, notas nuevas, atrasadas, próximos 7 días y anuncios recientes que todavía sirvan. Si no hay nada que contar, no llega.
+- **Reporte semanal**, los domingos a las 20:00: completadas (y comparación con la semana anterior), tardías, vencidas sin hacer, notas y promedio, días de creada a completada, anticipación con la que entregas, lo que viene y un comentario con sugerencias. El detalle por tarea queda dentro de la página.
+
+Setup: agrega el secret `OPENROUTER_API_KEY`. Opcional: la variable `OPENROUTER_MODEL` (default `qwen/qwen3.7-flash`).
+
+Privacidad: con la llave puesta, los nombres de tareas y cursos, tus notas y el texto de los anuncios recientes se envían a OpenRouter.
+
+Las fechas quedan en `Created At` (cuando el profesor creó la tarea en Canvas), `Completed At` (cuando la entregaste o la marcaste como hecha), `Graded At` y la fórmula `Days to Complete`. Lo calificado sin entrega en línea no tiene `Completed At`.
+
 ## Botón "Sincronizar ahora" en Notion (opcional)
 
 Para forzar un sync sin esperar las 4 horas. Notion no puede llamar la API de GitHub directamente, así que el botón manda un webhook a un relay en Vercel ([api/trigger.py](api/trigger.py)) que valida un secreto y dispara el workflow con `workflow_dispatch`.
